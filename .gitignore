@@ -5,6 +5,11 @@
 secrets.h
 credentials.h
 
+# Spotify authentication
+tokens.json
+spotify_tokens.json
+*.token
+
 # Python
 __pycache__/
 *.py[cod]
