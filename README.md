@@ -59,6 +59,16 @@ Serial Monitor reports the filtered GPIO 1 reading and GPIO 13 duty after a brig
 
 If the light flickers while the image stays intact, select **Weather only** and turn the knob to maximum. With the default settings and ESP32 core 4.0, look for `256/256` at 115200 baud. This holds the output continuously high. If it still flickers at a steady maximum, check the display supply, common ground, LED jumper and driver connections with power disconnected. If the reported duty changes with the knob stationary, check the potentiometer wiper and its ground connection.
 
+### Test the backlight
+
+Upload [BacklightTest](examples/BacklightTest/BacklightTest.ino) with the same board and partition settings as the dashboard. It uses the existing wiring and displays a static gray screen with Wi-Fi and knob sampling disabled.
+
+1. Watch **100% steady GPIO** for 30 seconds. GPIO 13 stays high with PWM disabled.
+2. Tap **Mode** (GPIO 7) and watch **50% fixed PWM** for 30 seconds. Tap again to compare.
+3. Upload [SpotifyAndWeather](SpotifyAndWeather/SpotifyAndWeather.ino) again to restore the dashboard. Reset alone restarts the test.
+
+If both settings flicker, check the display power, ground and backlight connections. If only half brightness flickers, check the backlight driver's PWM response.
+
 ### Missing album art
 
 The display tries the preferred cover and then a smaller version if available. If both fail, check Serial Monitor at 115200 baud for the artwork HTTP status, transfer errors or JPEG decoder result. A JPEG render result of 0 means success.
@@ -73,6 +83,7 @@ If the ESP32 4.0.0 linker stops at a space in your Windows username, run [build.
 | --- | --- |
 | [authorize.py](tools/spotify_auth/authorize.py) | Authorizes Spotify, saves a local refresh token and checks playback. |
 | [DisplayTest](examples/DisplayTest/DisplayTest.ino) | Draws a sample player to check the screen and wiring. |
+| [BacklightTest](examples/BacklightTest/BacklightTest.ino) | Compares constant full brightness with fixed 50% PWM using the Mode button. |
 | [WiFiDisplayTest](examples/WiFiDisplayTest/WiFiDisplayTest.ino) | Shows network status, IP address and signal strength. |
 | [TimeDateWeatherTest](examples/TimeDateWeatherTest/TimeDateWeatherTest.ino) | Tests the clock and Open-Meteo weather without Spotify. |
 | [SpotifyESP32Test](examples/SpotifyESP32Test/SpotifyESP32Test.ino) | Earlier playback test using a temporary access token in its own local `secrets.h`. |
