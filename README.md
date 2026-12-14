@@ -34,7 +34,7 @@ Wire each normally open momentary switch between its GPIO and GND. The sketch en
 The display starts in combined mode. GPIO 7 cycles through these views in order.
 
 1. **Spotify and weather** shows both panels while music plays and expands the weather when playback pauses or stops.
-2. **Spotify only** shows a larger cover, song details and a full-width progress bar. A paused track stays visible if Spotify still reports it.
+2. **Spotify only** shows a larger cover, larger scrolling song and artist labels and a full-width progress bar. The upper-right corner shows playback status, local time and date. A paused track stays visible if Spotify still reports it.
 3. **Weather only** keeps the clock and forecast panel full screen. The music buttons still work.
 
 ### Enable playback controls
@@ -45,6 +45,8 @@ If you previously set up the read-only display, run `python tools/spotify_auth/a
 
 Serial Monitor at 115200 baud reports each command. HTTP 204 means accepted. For 403 check the account, authorization and playback restrictions. For 404 start playback on a Spotify device. For 429 wait for Spotify's retry interval.
 
+Pressing GPIO 5 should print `Play/Pause pressed on GPIO 5`. If it doesn't, check that pressing the switch connects GPIO 5 to GND. The ESP32 checks Spotify's current state before sending the play or pause request. Look for `Spotify play HTTP` or `Spotify pause HTTP` after the state check.
+
 ### Brightness knob
 
 Use a 10 kΩ linear potentiometer. Connect one outer terminal to **3V3**, the center wiper to **GPIO 1** and the other outer terminal to **GND**. Swap the outer terminals if you want to reverse the direction.
@@ -52,6 +54,8 @@ Use a 10 kΩ linear potentiometer. Connect one outer terminal to **3V3**, the ce
 **GPIO 13** outputs a 5 kHz active-high PWM signal. Connect it to a 3.3 V compatible backlight control input on the display or an external backlight driver with a shared ground. Check the module's pinout first. A raw LED supply pin needs a suitable driver and current limiting. Do not power the backlight directly from a GPIO or connect the GPIO to a pin tied to the supply. A backlight wired permanently to power stays at full brightness.
 
 The knob keeps a small minimum brightness so the screen remains visible. Change `BACKLIGHT_PIN` in the sketch if your driver uses a different pin.
+
+Turn the knob while watching Serial Monitor. The GPIO 1 value should move between roughly 0 and 4095. The GPIO 13 value is the configured PWM duty, not a measurement of the backlight. A value of -1 indicates PWM setup or output failed. If both values change but brightness stays fixed, check the driver's input and shared ground. Set `BACKLIGHT_ACTIVE_LOW` to `true` only if your driver expects an inverted signal.
 
 ### Missing album art
 

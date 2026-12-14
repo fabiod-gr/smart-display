@@ -43,6 +43,7 @@ int artX = 170, artY = 23, artSize = 140;
 
 const int TEXT_X = 170;
 const int TEXT_W = 140;
+const int MUSIC_LABEL_W = 93;  // 93 source pixels at 1.5x fit the 140 px column.
 
 int barX = 170;
 const int BAR_Y = 210;
@@ -138,30 +139,49 @@ enum Button { PREVIOUS_TRACK, PLAY_PAUSE, NEXT_TRACK, MODE_BUTTON };
 const uint8_t BUTTON_PINS[] = {4, 5, 6, 7};
 const uint8_t POT_PIN = 1;
 const uint8_t BACKLIGHT_PIN = 13;  // Active-high PWM input on a backlight driver
+const bool BACKLIGHT_ACTIVE_LOW = false;
 QueueHandle_t presses;
 uint32_t rateLimitUntil = 0;
 
 void sampleControls(void*) {
   uint8_t history[4] = {};
   bool down[4] = {};
+  analogReadResolution(12);
+  analogRead(POT_PIN);  // Register the ADC channel before configuring attenuation.
+  analogSetPinAttenuation(POT_PIN, ADC_11db);
   bool pwm = ledcAttach(BACKLIGHT_PIN, 5000, 8);
   if (!pwm) Serial.println("Backlight PWM setup failed");
   int filtered = analogRead(POT_PIN);
   int previousDuty = -10;
+  int reportedDuty = -10;
+  uint32_t lastReport = 0;
   for (;;) {
     for (uint8_t i = 0; i < 4; ++i) {
       history[i] = ((history[i] << 1) | (digitalRead(BUTTON_PINS[i]) == LOW)) & 0x1F;
       if (history[i] == 0) down[i] = false;
       if (history[i] == 0x1F && !down[i]) {
         down[i] = true;
-        xQueueSend(presses, &i, 0);
+        if (i == PLAY_PAUSE) Serial.println("Play/Pause pressed on GPIO 5");
+        if (xQueueSend(presses, &i, 0) != pdTRUE) Serial.println("Button queue full");
       }
     }
     filtered = (7 * filtered + analogRead(POT_PIN) + 4) / 8;
-    int duty = map(filtered, 0, 4095, 8, 255);
-    if (pwm && abs(duty - previousDuty) >= 3) {
-      ledcWrite(BACKLIGHT_PIN, duty);
-      previousDuty = duty;
+    // Keep a visible minimum and give the low end of the knob finer control.
+    int level = constrain(filtered, 40, 4030) - 40;
+    int duty = 8 + (int)(247UL * level * level / (3990UL * 3990UL));
+    if (pwm && abs(duty - previousDuty) >= 2) {
+      if (ledcWrite(BACKLIGHT_PIN, BACKLIGHT_ACTIVE_LOW ? 255 - duty : duty)) {
+        previousDuty = duty;
+      } else {
+        Serial.println("GPIO 13 PWM write failed");
+        pwm = false;
+      }
+    }
+    if (millis() - lastReport >= 300 && abs(duty - reportedDuty) >= 2) {
+      Serial.printf("Knob GPIO 1: %d, GPIO 13 PWM: %d/255\n",
+                    filtered, pwm ? (int)ledcRead(BACKLIGHT_PIN) : -1);
+      reportedDuty = duty;
+      lastReport = millis();
     }
     delay(5);
   }
@@ -482,15 +502,26 @@ void drawLabel(const String& text, int y, uint16_t color, int overflow,
   labelStrip.fillScreen(BG);
   japaneseText.setForegroundColor(color);
   japaneseText.drawUTF8(-offset, 14, text.c_str());
-  tft.drawRGBBitmap(TEXT_X, y, labelStrip.getBuffer(), TEXT_W, 18);
+  if (displayMode != MUSIC_ONLY) {
+    tft.drawRGBBitmap(TEXT_X, y, labelStrip.getBuffer(), TEXT_W, 18);
+    return;
+  }
+  // Scale the same UTF-8 glyphs without allocating a second full canvas.
+  uint16_t row[TEXT_W];
+  for (int dy = 0; dy < 27; ++dy) {
+    const uint16_t* src = labelStrip.getBuffer() + (dy * 2 / 3) * TEXT_W;
+    for (int dx = 0; dx < TEXT_W; ++dx) row[dx] = src[dx * MUSIC_LABEL_W / TEXT_W];
+    tft.drawRGBBitmap(TEXT_X, y + dy, row, TEXT_W, 1);
+  }
 }
 
 void updateLabels() {
   if (!hasTrack) return;
   uint32_t elapsed = isPlaying ? millis() - scrollStart : 0;
-  int y = displayMode == MUSIC_ONLY ? 94 : 168;
+  int y = displayMode == MUSIC_ONLY ? 105 : 168;
   drawLabel(songTitle, y, WHITE, titleOverflow, elapsed, titleOffset);
-  drawLabel(artistName, y + 19, ACCENT, artistOverflow, elapsed, artistOffset);
+  drawLabel(artistName, displayMode == MUSIC_ONLY ? 138 : y + 19,
+            ACCENT, artistOverflow, elapsed, artistOffset);
 }
 
 // ========================================
@@ -558,10 +589,23 @@ void drawWeatherIcon(int code, int x, int y) {
 bool fullWeather = false;
 
 void drawClock() {
-  if (displayMode == MUSIC_ONLY) return;
   time_t now = time(nullptr);
   struct tm localTime;
   char text[32];
+  if (displayMode == MUSIC_ONLY) {
+    bool synced = now >= 1700000000 && localtime_r(&now, &localTime);
+    tft.setTextSize(2);
+    tft.setTextColor(WHITE, BG);
+    tft.setCursor(214, 32);
+    if (synced) strftime(text, sizeof(text), "%I:%M %p", &localTime);
+    tft.print(synced ? text : "--:--   ");
+    tft.setTextSize(1);
+    tft.setTextColor(DIM, BG);
+    tft.setCursor(214, 56);
+    if (synced) strftime(text, sizeof(text), "%a, %b %d %Y", &localTime);
+    tft.printf("%16s", synced ? text : "Syncing time");
+    return;
+  }
   int x = fullWeather ? 16 : 8;
   if (now < 1700000000 || !localtime_r(&now, &localTime)) {
     tft.setTextSize(1);
@@ -713,6 +757,11 @@ bool fetchWeather() {
 void drawPlaybackHeading() {
   tft.setTextSize(1);
   tft.setTextColor(ACCENT, BG);
+  if (displayMode == MUSIC_ONLY) {
+    tft.setCursor(244, 12);
+    tft.print(isPlaying ? "NOW PLAYING" : "     PAUSED");
+    return;
+  }
   tft.setCursor(TEXT_X, 10);
   tft.print(isPlaying ? "NOW PLAYING" : "PAUSED     ");
 }
@@ -720,6 +769,7 @@ void drawPlaybackHeading() {
 void drawBaseScreen() {
   prepareSpotifyPanel();
   drawPlaybackHeading();
+  if (displayMode == MUSIC_ONLY) drawClock();
 
   tft.drawRect(
     artX - 1,
@@ -753,7 +803,9 @@ void showStatus(const String& message) {
   prepareSpotifyPanel();
   tft.setTextColor(ACCENT);
   tft.setTextSize(1);
-  tft.setCursor(TEXT_X, 10);
+  if (displayMode == MUSIC_ONLY) drawClock();
+  tft.setTextColor(ACCENT);
+  tft.setCursor(displayMode == MUSIC_ONLY ? 268 : TEXT_X, 10);
   tft.print("SPOTIFY");
 
   tft.setTextColor(WHITE);
@@ -770,8 +822,9 @@ void showStatus(const String& message) {
 // ========================================
 
 void drawSongText() {
-  titleOverflow = japaneseText.getUTF8Width(songTitle.c_str()) - TEXT_W;
-  artistOverflow = japaneseText.getUTF8Width(artistName.c_str()) - TEXT_W;
+  int width = displayMode == MUSIC_ONLY ? MUSIC_LABEL_W : TEXT_W;
+  titleOverflow = japaneseText.getUTF8Width(songTitle.c_str()) - width;
+  artistOverflow = japaneseText.getUTF8Width(artistName.c_str()) - width;
   titleOffset = artistOffset = -1;
   scrollStart = millis();
   updateLabels();
@@ -1073,7 +1126,17 @@ void respectRateLimit(HTTPClient& http) {
 
 void sendPlaybackCommand(uint8_t button) {
   const bool toggle = button == PLAY_PAUSE;
-  const char* action = toggle ? (isPlaying ? "pause" : "play") :
+  bool playing = isPlaying;
+  if (toggle) {
+    // Playback may have changed on another device since our last display poll.
+    JsonDocument state;
+    if (!readPlayback(state)) {
+      Serial.println("Play/Pause: could not check playback state");
+      return;
+    }
+    playing = state["is_playing"].as<bool>();
+  }
+  const char* action = toggle ? (playing ? "pause" : "play") :
                        (button == NEXT_TRACK ? "next" : "previous");
   WiFiClientSecure client;
   configureTLS(client);
@@ -1086,16 +1149,23 @@ void sendPlaybackCommand(uint8_t button) {
   const char* headers[] = {"Retry-After"};
   http.collectHeaders(headers, 1);
   http.addHeader("Authorization", "Bearer " + spotifyAccessToken);
+  if (toggle) http.addHeader("Content-Type", "application/json");
   http.addHeader("Content-Length", "0");
-  int status = http.sendRequest(toggle ? "PUT" : "POST");
+  int status = toggle ? http.PUT(String()) : http.sendRequest("POST");
   Serial.printf("Spotify %s HTTP: %d\n", action, status);
+  if (status >= 400) {
+    JsonDocument error;
+    if (!deserializeJson(error, http.getString())) {
+      Serial.printf("Spotify reason: %s\n", error["error"]["reason"] | "unspecified");
+    }
+  }
   if (status == 429) respectRateLimit(http);
   http.end();
   if (status == 200 || status == 204) {
     if (toggle) {
       progressAtSync = currentProgress();
       progressSyncMillis = millis();
-      isPlaying = !isPlaying;
+      isPlaying = !playing;
       if (!isPlaying && displayMode == COMBINED) showWeatherOnly();
       if (hasTrack) {
         drawPlaybackHeading();
@@ -1114,9 +1184,8 @@ void sendPlaybackCommand(uint8_t button) {
   }
 }
 
-void fetchSpotify() {
-
-  if (!tokenValid) return;
+bool readPlayback(JsonDocument& doc) {
+  if (!tokenValid) return false;
 
   WiFiClientSecure client;
   configureTLS(client);
@@ -1125,7 +1194,7 @@ void fetchSpotify() {
 
   if (!http.begin(client, SPOTIFY_URL)) {
     Serial.println("Spotify HTTP setup failed");
-    return;
+    return false;
   }
 
   http.setTimeout(10000);
@@ -1144,10 +1213,8 @@ void fetchSpotify() {
 
   if (status == 204) {
     http.end();
-    isPlaying = false;
-    if (displayMode == MUSIC_ONLY) showStatus("No active playback");
-    else showWeatherOnly();
-    return;
+    doc["is_playing"] = false;
+    return true;
   }
 
   if (status == 401) {
@@ -1161,7 +1228,7 @@ void fetchSpotify() {
     nextPollAt = millis() + 1000;
 
     Serial.println("Access token rejected");
-    return;
+    return false;
   }
 
   if (status == 429) {
@@ -1169,24 +1236,27 @@ void fetchSpotify() {
     http.end();
 
     Serial.println("Spotify rate limited");
-    return;
+    return false;
   }
 
   if (status != 200) {
     http.end();
-    return;
+    return false;
   }
 
   String response = http.getString();
   http.end();
 
-  JsonDocument doc;
-
-  if (deserializeJson(doc, response)) {
+  if (deserializeJson(doc, response) || !doc["is_playing"].is<bool>()) {
     Serial.println("Spotify JSON error");
-    return;
+    return false;
   }
+  return true;
+}
 
+void fetchSpotify() {
+  JsonDocument doc;
+  if (!readPlayback(doc)) return;
   JsonVariant track = doc["item"];
 
   bool newPlaying = doc["is_playing"] | false;
@@ -1276,8 +1346,6 @@ void fetchSpotify() {
 
     // Release the playback response before opening the artwork connection.
     doc.clear();
-    response = String();
-    client.stop();
     artworkReady = downloadArtwork(newArt);
     if (!artworkReady && !smallArt.isEmpty() && smallArt != newArt) {
       Serial.println("Trying smaller album image");
@@ -1302,20 +1370,19 @@ void fetchSpotify() {
 void setup() {
 
   Serial.begin(115200);
-  for (uint8_t pin : BUTTON_PINS) pinMode(pin, INPUT_PULLUP);
-  analogReadResolution(12);
-  analogSetPinAttenuation(POT_PIN, ADC_11db);
-  presses = xQueueCreate(8, sizeof(uint8_t));
-  if (!presses || xTaskCreate(sampleControls, "controls", 4096, nullptr, 2, nullptr) != pdPASS) {
-    Serial.println("Controls unavailable");
-  }
-
   SPI.begin(
     TFT_SCLK, -1, TFT_MOSI, TFT_CS
   );
 
   tft.begin();
   tft.setRotation(1);
+
+  // Configure controls last, after the display has claimed its SPI pins.
+  for (uint8_t pin : BUTTON_PINS) pinMode(pin, INPUT_PULLUP);
+  presses = xQueueCreate(8, sizeof(uint8_t));
+  if (!presses || xTaskCreate(sampleControls, "controls", 4096, nullptr, 2, nullptr) != pdPASS) {
+    Serial.println("Controls unavailable");
+  }
 
   tft.fillScreen(BG);
   drawDashboard();
