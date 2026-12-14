@@ -32,13 +32,13 @@ U8G2_FOR_ADAFRUIT_GFX japaneseText;
 
 #define BG     ILI9341_BLACK
 #define WHITE  ILI9341_WHITE
-#define GREEN  0x07E0
+#define ACCENT 0x349F
 #define GRAY   0x8410
 #define DIM    0xBDF7
 
-const int ART_X = 184;
-const int ART_Y = 27;
-const int ART_SIZE = 112;
+const int ART_X = 170;
+const int ART_Y = 23;
+const int ART_SIZE = 140;
 
 const int TEXT_X = 170;
 const int TEXT_W = 140;
@@ -419,111 +419,43 @@ bool refreshSpotifyToken() {
 }
 
 // ========================================
-// 11. UTF-8 TEXT HELPERS
+// 11. SINGLE-LINE TRACK LABELS
 // ========================================
 
-size_t utf8Bytes(uint8_t c) {
+// Clip every glyph to its own strip, including descenders and scrolling text.
+GFXcanvas16 labelStrip(TEXT_W, 18);
+int titleOverflow = 0;
+int artistOverflow = 0;
+uint32_t scrollStart = 0;
+int titleOffset = -1;
+int artistOffset = -1;
 
-  if ((c & 0x80) == 0) return 1;
-  if ((c & 0xE0) == 0xC0) return 2;
-  if ((c & 0xF0) == 0xE0) return 3;
-  if ((c & 0xF8) == 0xF0) return 4;
-
-  return 1;
+void drawLabel(const String& text, int y, uint16_t color, int overflow,
+               uint32_t elapsed, int& previous) {
+  int offset = 0;
+  if (overflow > 0) {
+    // Pause at both ends. Reveal the end, then glide back left-to-right.
+    const uint32_t hold = 1400;
+    uint32_t travel = overflow * 65UL;
+    uint32_t phase = elapsed % (2 * (travel + hold));
+    if (phase >= hold + travel + hold)
+      offset = overflow - (phase - hold - travel - hold) / 65;
+    else if (phase >= hold)
+      offset = min(overflow, (int)((phase - hold) / 65));
+  }
+  if (offset == previous || !labelStrip.getBuffer()) return;
+  previous = offset;
+  labelStrip.fillScreen(BG);
+  japaneseText.setForegroundColor(color);
+  japaneseText.drawUTF8(-offset, 14, text.c_str());
+  tft.drawRGBBitmap(TEXT_X, y, labelStrip.getBuffer(), TEXT_W, 18);
 }
 
-size_t fittingEnd(
-  const String& text,
-  size_t start,
-  int maxWidth
-) {
-
-  size_t pos = start;
-  size_t good = start;
-
-  while (pos < text.length()) {
-
-    size_t count =
-      utf8Bytes((uint8_t)text[pos]);
-
-    if (pos + count > text.length()) break;
-
-    size_t next = pos + count;
-
-    String candidate =
-      text.substring(start, next);
-
-    if (japaneseText.getUTF8Width(
-          candidate.c_str()
-        ) > maxWidth) {
-      break;
-    }
-
-    good = next;
-    pos = next;
-  }
-
-  return good;
-}
-
-size_t drawUnicodeLine(
-  const String& text,
-  size_t start,
-  int x,
-  int baseline,
-  int width,
-  bool ellipsis
-) {
-
-  if (start >= text.length()) {
-    return text.length();
-  }
-
-  size_t end =
-    fittingEnd(text, start, width);
-
-  String output =
-    text.substring(start, end);
-
-  if (ellipsis && end < text.length()) {
-
-    while (
-      output.length() &&
-      japaneseText.getUTF8Width(
-        (output + "...").c_str()
-      ) > width
-    ) {
-
-      size_t pos = 0;
-      size_t last = 0;
-
-      while (pos < output.length()) {
-        last = pos;
-        pos += utf8Bytes(
-          (uint8_t)output[pos]
-        );
-      }
-
-      output.remove(last);
-    }
-
-    output += "...";
-  }
-
-  japaneseText.drawUTF8(
-    x, baseline, output.c_str()
-  );
-
-  if (end == start) {
-    return min(
-      text.length(),
-      start + utf8Bytes(
-        (uint8_t)text[start]
-      )
-    );
-  }
-
-  return end;
+void updateLabels() {
+  if (!hasTrack || !isPlaying) return;
+  uint32_t elapsed = millis() - scrollStart;
+  drawLabel(songTitle, 168, WHITE, titleOverflow, elapsed, titleOffset);
+  drawLabel(artistName, 187, ACCENT, artistOverflow, elapsed, artistOffset);
 }
 
 // ========================================
@@ -533,7 +465,8 @@ size_t drawUnicodeLine(
 const char* weatherDescription(int code) {
   switch (code) {
     case 0: return "Clear";
-    case 1: case 2: return "Partly cloudy";
+    case 1: return "Mostly clear";
+    case 2: return "Part cloudy";
     case 3: return "Cloudy";
     case 45: case 48: return "Fog";
     case 51: case 53: case 55: case 56: case 57: return "Drizzle";
@@ -587,66 +520,98 @@ void drawWeatherIcon(int code, int x, int y) {
   }
 }
 
+bool fullWeather = false;
+
 void drawClock() {
-  tft.fillRect(0, 30, 158, 47, BG);
-  tft.setTextWrap(false);
-  tft.setTextSize(1);
   time_t now = time(nullptr);
   struct tm localTime;
   char text[32];
-  tft.setTextColor(WHITE);
-  if (now >= 1700000000 && localtime_r(&now, &localTime)) {
-    strftime(text, sizeof(text), "%I:%M %p", &localTime);
-    tft.setTextSize(2);
-    tft.setCursor(10, 37);
-    tft.print(text);
-    strftime(text, sizeof(text), "%a, %b %d, %Y", &localTime);
+  int x = fullWeather ? 16 : 8;
+  if (now < 1700000000 || !localtime_r(&now, &localTime)) {
     tft.setTextSize(1);
-    tft.setTextColor(DIM);
-    tft.setCursor(10, 62);
-    tft.print(text);
-  } else {
-    tft.setCursor(10, 42);
+    tft.setTextColor(DIM, BG);
+    tft.setCursor(x, 38);
     tft.print("Waiting for time sync");
+    return;
   }
+  strftime(text, sizeof(text), "%I:%M", &localTime);
+  tft.setTextColor(WHITE, BG);
+  tft.setTextSize(fullWeather ? 7 : 4);
+  tft.setCursor(x, 27);
+  tft.print(text);
+  tft.setTextSize(fullWeather ? 4 : 2);
+  tft.setCursor(fullWeather ? 238 : 131, fullWeather ? 49 : 41);
+  tft.print(localTime.tm_hour < 12 ? "AM" : "PM");
+
+  strftime(text, sizeof(text), fullWeather ? "%a, %b %d, %Y" : "%a, %b %d", &localTime);
+  tft.setTextSize(fullWeather ? 3 : 2);
+  tft.setTextColor(DIM, BG);
+  tft.setCursor(x, fullWeather ? 89 : 66);
+  tft.print(text);
 }
 
 void drawWeatherPanel() {
-  tft.fillRect(0, 90, 158, 150, BG);
+  int x = fullWeather ? 16 : 8;
+  int top = fullWeather ? 132 : 96;
   tft.setTextSize(1);
-  tft.setTextWrap(false);
-  tft.setTextColor(DIM);
-  tft.setCursor(10, 96);
+  tft.setTextColor(ACCENT, BG);
+  tft.setCursor(x, top);
   tft.print(WEATHER_CITY);
-  if (weatherAvailable) {
-    tft.setTextColor(WHITE);
-    tft.setTextSize(2);
-    tft.setCursor(10, 115);
-    tft.printf("%.0f F", weatherTemperature);
-    tft.setTextSize(1);
-    tft.setCursor(10, 145);
-    tft.print(weatherDescription(weatherCode));
-    tft.setTextColor(DIM);
-    tft.setCursor(10, 176);
-    tft.printf("Humidity  %.0f%%", weatherHumidity);
-    tft.setCursor(10, 193);
-    tft.printf("Wind      %.0f mph", weatherWind);
-    drawWeatherIcon(weatherCode, 99, 108);
-  } else {
-    tft.setCursor(10, 120);
+  if (!weatherAvailable) {
+    tft.setCursor(x, top + 17);
     tft.print("Weather unavailable");
+    return;
   }
+
+  tft.setTextColor(WHITE, BG);
+  tft.setTextSize(fullWeather ? 4 : 3);
+  tft.setCursor(x, top + 15);
+  tft.printf("%-5s", (String(weatherTemperature, 0) + "F").c_str());
+  int iconX = fullWeather ? 140 : 106;
+  tft.fillRect(iconX, top + 6, 40, 44, BG);
+  drawWeatherIcon(weatherCode, iconX, top + 6);
+
+  const char* condition = weatherDescription(weatherCode);
+  tft.setTextSize(2);
+  tft.setCursor(x, top + 57);
+  tft.printf("%-12s", condition);
+  tft.setTextColor(DIM, BG);
+  tft.setTextSize(2);
+  tft.setCursor(fullWeather ? 196 : x, fullWeather ? 151 : 188);
+  tft.printf("RH %3.0f%%", weatherHumidity);
+  tft.setCursor(fullWeather ? 196 : x, fullWeather ? 182 : 213);
+  tft.printf("%3.0f mph", weatherWind);
 }
 
 void drawDashboard() {
-  tft.fillRect(0, 0, 158, 240, BG);
+  tft.setTextWrap(false);
   tft.setTextSize(1);
-  tft.setTextColor(GREEN);
-  tft.setCursor(10, 10);
+  tft.setTextColor(ACCENT);
+  tft.setCursor(8, 8);
   tft.print("CLOCK & WEATHER");
-  tft.drawFastHLine(10, 83, 138, GRAY);
+  tft.drawFastHLine(8, fullWeather ? 121 : 88, fullWeather ? 304 : 143, GRAY);
   drawClock();
   drawWeatherPanel();
+}
+
+void showWeatherOnly() {
+  if (fullWeather) return;
+  fullWeather = true;
+  hasTrack = false;
+  lastStatus = "";
+  tft.fillScreen(BG);
+  drawDashboard();
+}
+
+void prepareSpotifyPanel() {
+  if (fullWeather) {
+    fullWeather = false;
+    tft.fillScreen(BG);
+    drawDashboard();
+  } else {
+    tft.fillRect(160, 0, 160, 240, BG);
+  }
+  tft.drawFastVLine(159, 8, 224, GRAY);
 }
 
 bool fetchWeather() {
@@ -687,15 +652,9 @@ bool fetchWeather() {
 }
 
 void drawBaseScreen() {
-
-  tft.fillScreen(BG);
-  tft.setTextWrap(false);
-
-  drawDashboard();
-
-  tft.drawFastVLine(159, 8, 224, GRAY);
+  prepareSpotifyPanel();
   tft.setTextSize(1);
-  tft.setTextColor(GREEN);
+  tft.setTextColor(ACCENT);
   tft.setCursor(TEXT_X, 10);
   tft.print("NOW PLAYING");
 
@@ -727,12 +686,8 @@ void showStatus(const String& message) {
 
   hasTrack = false;
   lastStatus = message;
-
-  tft.fillScreen(BG);
-
-  drawDashboard();
-  tft.drawFastVLine(159, 8, 224, GRAY);
-  tft.setTextColor(GREEN);
+  prepareSpotifyPanel();
+  tft.setTextColor(ACCENT);
   tft.setTextSize(1);
   tft.setCursor(TEXT_X, 10);
   tft.print("SPOTIFY");
@@ -751,34 +706,11 @@ void showStatus(const String& message) {
 // ========================================
 
 void drawSongText() {
-
-  tft.fillRect(TEXT_X, 146, TEXT_W, 58, BG);
-
-  japaneseText.setFont(
-    u8g2_font_unifont_t_japanese2
-  );
-
-  japaneseText.setForegroundColor(WHITE);
-
-  size_t next = drawUnicodeLine(
-    songTitle, 0,
-    TEXT_X, 158, TEXT_W, false
-  );
-
-  if (next < songTitle.length()) {
-
-    drawUnicodeLine(
-      songTitle, next,
-      TEXT_X, 175, TEXT_W, true
-    );
-  }
-
-  japaneseText.setForegroundColor(GREEN);
-
-  drawUnicodeLine(
-    artistName, 0,
-    TEXT_X, next < songTitle.length() ? 191 : 176, TEXT_W, true
-  );
+  titleOverflow = japaneseText.getUTF8Width(songTitle.c_str()) - TEXT_W;
+  artistOverflow = japaneseText.getUTF8Width(artistName.c_str()) - TEXT_W;
+  titleOffset = artistOffset = -1;
+  scrollStart = millis();
+  updateLabels();
 }
 
 // ========================================
@@ -825,7 +757,7 @@ void drawProgress(bool force = false) {
 
     if (barWidth > 0) {
       tft.fillRect(
-        BAR_X, BAR_Y, barWidth, 7, GREEN
+        BAR_X, BAR_Y, barWidth, 7, ACCENT
       );
     }
 
@@ -839,7 +771,7 @@ void drawProgress(bool force = false) {
       BAR_Y,
       barWidth - previousBarWidth,
       7,
-      GREEN
+      ACCENT
     );
   }
 
@@ -852,34 +784,14 @@ void drawProgress(bool force = false) {
 
     previousElapsedSecond = seconds;
 
-    tft.fillRect(BAR_X, 220, 48, 19, BG);
-
-    char elapsed[16];
-    char total[16];
-
-    snprintf(
-      elapsed, sizeof(elapsed),
-      "%lu:%02lu",
-      (unsigned long)(progress / 60000UL),
-      (unsigned long)((progress / 1000UL) % 60)
-    );
-
-    snprintf(
-      total, sizeof(total),
-      "%lu:%02lu",
-      (unsigned long)(durationMs / 60000UL),
-      (unsigned long)((durationMs / 1000UL) % 60)
-    );
-
-    tft.setTextColor(WHITE);
+    tft.setTextColor(WHITE, BG);
     tft.setTextSize(1);
-
     tft.setCursor(BAR_X, 224);
-    tft.print(elapsed);
-
-    tft.fillRect(BAR_X + BAR_W - 42, 220, 42, 19, BG);
-    tft.setCursor(BAR_X + BAR_W - 36, 224);
-    tft.print(total);
+    tft.printf("%lu:%02lu    ", (unsigned long)(progress / 60000UL),
+               (unsigned long)(seconds % 60));
+    tft.setCursor(BAR_X + BAR_W - 48, 224);
+    tft.printf("%5lu:%02lu", (unsigned long)(durationMs / 60000UL),
+               (unsigned long)((durationMs / 1000UL) % 60));
   }
 }
 
@@ -1033,24 +945,7 @@ bool downloadArtwork(const String& url) {
 // 19. RENDER ARTWORK
 // ========================================
 
-void drawArtwork() {
-
-  tft.fillRect(
-    ART_X, ART_Y,
-    ART_SIZE, ART_SIZE,
-    BG
-  );
-
-  if (!artworkReady) {
-
-    tft.setTextColor(DIM);
-    tft.setTextSize(1);
-    tft.setCursor(ART_X + 8, ART_Y + ART_SIZE / 2);
-    tft.print("No artwork");
-
-    return;
-  }
-
+bool renderCover() {
   uint16_t width = 0;
   uint16_t height = 0;
 
@@ -1059,8 +954,7 @@ void drawArtwork() {
   );
 
   if (result != JDR_OK) {
-    artworkReady = false;
-    return;
+    return false;
   }
 
   int scale = 1;
@@ -1071,11 +965,10 @@ void drawArtwork() {
     scale *= 2;
   }
 
-  decodedArtWidth = (width + scale - 1) / scale;
-  decodedArtHeight = (height + scale - 1) / scale;
+  decodedArtWidth = width / scale;
+  decodedArtHeight = height / scale;
   if (!decodedArtWidth || !decodedArtHeight) {
-    artworkReady = false;
-    return;
+    return false;
   }
 
   TJpgDec.setJpgScale(scale);
@@ -1089,9 +982,17 @@ void drawArtwork() {
     result
   );
 
-  if (result != JDR_OK) {
-    artworkReady = false;
-  }
+  return result == JDR_OK;
+}
+
+void drawArtwork() {
+  if (artworkReady && renderCover()) return;
+  artworkReady = false;
+  tft.fillRect(ART_X, ART_Y, ART_SIZE, ART_SIZE, BG);
+  tft.setTextColor(DIM);
+  tft.setTextSize(1);
+  tft.setCursor(ART_X + 40, ART_Y + ART_SIZE / 2);
+  tft.print("No artwork");
 }
 
 // ========================================
@@ -1128,7 +1029,7 @@ void fetchSpotify() {
 
   if (status == 204) {
     http.end();
-    showStatus("No active Spotify playback");
+    showWeatherOnly();
     return;
   }
 
@@ -1179,10 +1080,10 @@ void fetchSpotify() {
 
   JsonVariant track = doc["item"];
 
-  if (track.isNull() ||
+  if (!(doc["is_playing"] | false) || track.isNull() ||
       !track["name"].is<const char*>()) {
 
-    showStatus("No music track available");
+    showWeatherOnly();
     return;
   }
 
@@ -1289,7 +1190,9 @@ void setup() {
   tft.begin();
   tft.setRotation(1);
 
-  japaneseText.begin(tft);
+  tft.fillScreen(BG);
+  drawDashboard();
+  japaneseText.begin(labelStrip);
   japaneseText.setFontMode(1);
   japaneseText.setFontDirection(0);
   japaneseText.setFont(
@@ -1413,6 +1316,10 @@ void loop() {
     if (lastWeatherSucceeded && (!wasAvailable ||
         oldTemperature != weatherTemperature || oldHumidity != weatherHumidity ||
         oldWind != weatherWind || oldCode != weatherCode)) {
+      if (!wasAvailable) {
+        // Remove the one-time "Weather unavailable" message.
+        tft.fillRect(fullWeather ? 16 : 8, fullWeather ? 149 : 113, 120, 8, BG);
+      }
       drawWeatherPanel();
     }
   }
@@ -1450,6 +1357,8 @@ void loop() {
     nextPollAt = millis() + POLL_MS;
     fetchSpotify();
   }
+
+  updateLabels();
 
   // Local progress updates
   if (hasTrack &&
