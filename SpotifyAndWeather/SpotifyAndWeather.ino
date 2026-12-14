@@ -36,16 +36,17 @@ U8G2_FOR_ADAFRUIT_GFX japaneseText;
 #define GRAY   0x8410
 #define DIM    0xBDF7
 
-const int ART_X = 170;
-const int ART_Y = 23;
-const int ART_SIZE = 140;
+enum DisplayMode { COMBINED, MUSIC_ONLY, WEATHER_ONLY };
+DisplayMode displayMode = COMBINED;
+const int MAX_ART_SIZE = 160;
+int artX = 170, artY = 23, artSize = 140;
 
 const int TEXT_X = 170;
 const int TEXT_W = 140;
 
-const int BAR_X = 170;
+int barX = 170;
 const int BAR_Y = 210;
-const int BAR_W = 140;
+int barW = 140;
 
 // ========================================
 // 3. SPOTIFY CONFIGURATION
@@ -130,6 +131,41 @@ int previousBarWidth = -1;
 int previousElapsedSecond = -1;
 
 String lastStatus;
+
+// Sample switches independently of blocking HTTPS requests. Only loop()
+// touches the display and Spotify, so neither needs a cross-task lock.
+enum Button { PREVIOUS_TRACK, PLAY_PAUSE, NEXT_TRACK, MODE_BUTTON };
+const uint8_t BUTTON_PINS[] = {4, 5, 6, 7};
+const uint8_t POT_PIN = 1;
+const uint8_t BACKLIGHT_PIN = 13;  // Active-high PWM input on a backlight driver
+QueueHandle_t presses;
+uint32_t rateLimitUntil = 0;
+
+void sampleControls(void*) {
+  uint8_t history[4] = {};
+  bool down[4] = {};
+  bool pwm = ledcAttach(BACKLIGHT_PIN, 5000, 8);
+  if (!pwm) Serial.println("Backlight PWM setup failed");
+  int filtered = analogRead(POT_PIN);
+  int previousDuty = -10;
+  for (;;) {
+    for (uint8_t i = 0; i < 4; ++i) {
+      history[i] = ((history[i] << 1) | (digitalRead(BUTTON_PINS[i]) == LOW)) & 0x1F;
+      if (history[i] == 0) down[i] = false;
+      if (history[i] == 0x1F && !down[i]) {
+        down[i] = true;
+        xQueueSend(presses, &i, 0);
+      }
+    }
+    filtered = (7 * filtered + analogRead(POT_PIN) + 4) / 8;
+    int duty = map(filtered, 0, 4095, 8, 255);
+    if (pwm && abs(duty - previousDuty) >= 3) {
+      ledcWrite(BACKLIGHT_PIN, duty);
+      previousDuty = duty;
+    }
+    delay(5);
+  }
+}
 
 // ========================================
 // 6. TIME AND TLS
@@ -450,10 +486,11 @@ void drawLabel(const String& text, int y, uint16_t color, int overflow,
 }
 
 void updateLabels() {
-  if (!hasTrack || !isPlaying) return;
-  uint32_t elapsed = millis() - scrollStart;
-  drawLabel(songTitle, 168, WHITE, titleOverflow, elapsed, titleOffset);
-  drawLabel(artistName, 187, ACCENT, artistOverflow, elapsed, artistOffset);
+  if (!hasTrack) return;
+  uint32_t elapsed = isPlaying ? millis() - scrollStart : 0;
+  int y = displayMode == MUSIC_ONLY ? 94 : 168;
+  drawLabel(songTitle, y, WHITE, titleOverflow, elapsed, titleOffset);
+  drawLabel(artistName, y + 19, ACCENT, artistOverflow, elapsed, artistOffset);
 }
 
 // ========================================
@@ -521,6 +558,7 @@ void drawWeatherIcon(int code, int x, int y) {
 bool fullWeather = false;
 
 void drawClock() {
+  if (displayMode == MUSIC_ONLY) return;
   time_t now = time(nullptr);
   struct tm localTime;
   char text[32];
@@ -549,6 +587,7 @@ void drawClock() {
 }
 
 void drawWeatherPanel() {
+  if (displayMode == MUSIC_ONLY) return;
   int x = fullWeather ? 16 : 8;
   int top = fullWeather ? 132 : 96;
   tft.setTextSize(1);
@@ -582,11 +621,12 @@ void drawWeatherPanel() {
 }
 
 void drawDashboard() {
+  if (displayMode == MUSIC_ONLY) return;
   tft.setTextWrap(false);
   tft.setTextSize(1);
   tft.setTextColor(ACCENT);
   tft.setCursor(8, 8);
-  tft.print("CLOCK & WEATHER");
+  tft.print(displayMode == WEATHER_ONLY ? "WEATHER ONLY" : "CLOCK & WEATHER");
   tft.drawFastHLine(8, fullWeather ? 121 : 88, fullWeather ? 304 : 143, GRAY);
   drawClock();
   drawWeatherPanel();
@@ -601,7 +641,28 @@ void showWeatherOnly() {
   drawDashboard();
 }
 
+void cycleMode() {
+  displayMode = static_cast<DisplayMode>((displayMode + 1) % 3);
+  bool music = displayMode == MUSIC_ONLY;
+  artX = music ? 6 : 170;
+  artY = music ? 33 : 23;
+  artSize = music ? MAX_ART_SIZE : 140;
+  barX = music ? 10 : TEXT_X;
+  barW = music ? 300 : TEXT_W;
+  hasTrack = false;
+  lastStatus = "";
+  fullWeather = displayMode == WEATHER_ONLY || (displayMode == COMBINED && !isPlaying);
+  tft.fillScreen(BG);
+  drawDashboard();
+  if (!fullWeather) showStatus("Checking Spotify...");
+  nextPollAt = 0;
+}
+
 void prepareSpotifyPanel() {
+  if (displayMode == MUSIC_ONLY) {
+    tft.fillScreen(BG);
+    return;
+  }
   if (fullWeather) {
     fullWeather = false;
     tft.fillScreen(BG);
@@ -649,23 +710,27 @@ bool fetchWeather() {
   return true;
 }
 
+void drawPlaybackHeading() {
+  tft.setTextSize(1);
+  tft.setTextColor(ACCENT, BG);
+  tft.setCursor(TEXT_X, 10);
+  tft.print(isPlaying ? "NOW PLAYING" : "PAUSED     ");
+}
+
 void drawBaseScreen() {
   prepareSpotifyPanel();
-  tft.setTextSize(1);
-  tft.setTextColor(ACCENT);
-  tft.setCursor(TEXT_X, 10);
-  tft.print("NOW PLAYING");
+  drawPlaybackHeading();
 
   tft.drawRect(
-    ART_X - 1,
-    ART_Y - 1,
-    ART_SIZE + 2,
-    ART_SIZE + 2,
+    artX - 1,
+    artY - 1,
+    artSize + 2,
+    artSize + 2,
     GRAY
   );
 
   tft.fillRect(
-    BAR_X, BAR_Y, BAR_W, 7, GRAY
+    barX, BAR_Y, barW, 7, GRAY
   );
 
   previousBarWidth = -1;
@@ -677,6 +742,7 @@ void drawBaseScreen() {
 // ========================================
 
 void showStatus(const String& message) {
+  if (displayMode == WEATHER_ONLY) return;
 
   if (!hasTrack && message == lastStatus) {
     return;
@@ -694,7 +760,7 @@ void showStatus(const String& message) {
   tft.setTextSize(1);
   // Keep long status messages inside the Spotify column.
   for (size_t start = 0; start < message.length(); start += 23) {
-    tft.setCursor(TEXT_X, 75 + (start / 23) * 12);
+    tft.setCursor(displayMode == MUSIC_ONLY ? 91 : TEXT_X, 75 + (start / 23) * 12);
     tft.print(message.substring(start, start + 23));
   }
 }
@@ -740,32 +806,32 @@ void drawProgress(bool force = false) {
 
   if (durationMs > 0) {
     barWidth = (int)(
-      (uint64_t)progress * BAR_W /
+      (uint64_t)progress * barW /
       durationMs
     );
   }
 
-  barWidth = constrain(barWidth, 0, BAR_W);
+  barWidth = constrain(barWidth, 0, barW);
 
   if (force || previousBarWidth < 0) {
 
     tft.fillRect(
-      BAR_X, BAR_Y, BAR_W, 7, GRAY
+      barX, BAR_Y, barW, 7, GRAY
     );
 
     if (barWidth > 0) {
       tft.fillRect(
-        BAR_X, BAR_Y, barWidth, 7, ACCENT
+        barX, BAR_Y, barWidth, 7, ACCENT
       );
     }
 
   } else if (barWidth < previousBarWidth) {
-    tft.fillRect(BAR_X + barWidth, BAR_Y,
+    tft.fillRect(barX + barWidth, BAR_Y,
                  previousBarWidth - barWidth, 7, GRAY);
   } else if (barWidth > previousBarWidth) {
 
     tft.fillRect(
-      BAR_X + previousBarWidth,
+      barX + previousBarWidth,
       BAR_Y,
       barWidth - previousBarWidth,
       7,
@@ -784,10 +850,10 @@ void drawProgress(bool force = false) {
 
     tft.setTextColor(WHITE, BG);
     tft.setTextSize(1);
-    tft.setCursor(BAR_X, 224);
+    tft.setCursor(barX, 224);
     tft.printf("%lu:%02lu    ", (unsigned long)(progress / 60000UL),
                (unsigned long)(seconds % 60));
-    tft.setCursor(BAR_X + BAR_W - 48, 224);
+    tft.setCursor(barX + barW - 48, 224);
     tft.printf("%5lu:%02lu", (unsigned long)(durationMs / 60000UL),
                (unsigned long)((durationMs / 1000UL) % 60));
   }
@@ -812,21 +878,21 @@ bool jpegOutput(
 
   // Map each decoder block onto the artwork square using nearest-neighbor
   // sampling, including upscaling when the source image is small.
-  int left = ((uint32_t)x * ART_SIZE + decodedArtWidth - 1) / decodedArtWidth;
-  int right = ((uint32_t)(x + w) * ART_SIZE + decodedArtWidth - 1) / decodedArtWidth;
-  int top = ((uint32_t)y * ART_SIZE + decodedArtHeight - 1) / decodedArtHeight;
-  int bottom = ((uint32_t)(y + h) * ART_SIZE + decodedArtHeight - 1) / decodedArtHeight;
-  right = min(right, ART_SIZE);
-  bottom = min(bottom, ART_SIZE);
-  uint16_t row[ART_SIZE];
+  int left = ((uint32_t)x * artSize + decodedArtWidth - 1) / decodedArtWidth;
+  int right = ((uint32_t)(x + w) * artSize + decodedArtWidth - 1) / decodedArtWidth;
+  int top = ((uint32_t)y * artSize + decodedArtHeight - 1) / decodedArtHeight;
+  int bottom = ((uint32_t)(y + h) * artSize + decodedArtHeight - 1) / decodedArtHeight;
+  right = min(right, artSize);
+  bottom = min(bottom, artSize);
+  uint16_t row[MAX_ART_SIZE];
   for (int destY = top; destY < bottom; destY++) {
-    int sourceY = (uint32_t)destY * decodedArtHeight / ART_SIZE - y;
+    int sourceY = (uint32_t)destY * decodedArtHeight / artSize - y;
     for (int destX = left; destX < right; destX++) {
-      int sourceX = (uint32_t)destX * decodedArtWidth / ART_SIZE - x;
+      int sourceX = (uint32_t)destX * decodedArtWidth / artSize - x;
       row[destX - left] = bitmap[sourceY * w + sourceX];
     }
     if (right > left)
-      tft.drawRGBBitmap(ART_X + left, ART_Y + destY, row, right - left, 1);
+      tft.drawRGBBitmap(artX + left, artY + destY, row, right - left, 1);
   }
   return true;
 }
@@ -856,7 +922,7 @@ String chooseArtwork(JsonArray images, String& smallest) {
       smallestWidth = width;
     }
 
-    if (width >= ART_SIZE &&
+    if (width >= artSize &&
         width < smallestSuitable) {
 
       selected = url;
@@ -965,8 +1031,8 @@ bool renderCover(const uint8_t* jpeg, uint32_t length) {
   int scale = 1;
 
   while (scale < 8 &&
-         width / (scale * 2) >= ART_SIZE &&
-         height / (scale * 2) >= ART_SIZE) {
+         width / (scale * 2) >= artSize &&
+         height / (scale * 2) >= artSize) {
     scale *= 2;
   }
 
@@ -989,16 +1055,64 @@ bool renderCover(const uint8_t* jpeg, uint32_t length) {
 }
 
 void showMissingArtwork() {
-  tft.fillRect(ART_X, ART_Y, ART_SIZE, ART_SIZE, BG);
+  tft.fillRect(artX, artY, artSize, artSize, BG);
   tft.setTextColor(DIM);
   tft.setTextSize(1);
-  tft.setCursor(ART_X + 40, ART_Y + ART_SIZE / 2);
+  tft.setCursor(artX + 40, artY + artSize / 2);
   tft.print("No artwork");
 }
 
 // ========================================
 // 20. FETCH SPOTIFY PLAYBACK
 // ========================================
+
+void respectRateLimit(HTTPClient& http) {
+  long seconds = http.header("Retry-After").toInt();
+  rateLimitUntil = millis() + (seconds > 0 ? seconds : 60) * 1000UL;
+}
+
+void sendPlaybackCommand(uint8_t button) {
+  const bool toggle = button == PLAY_PAUSE;
+  const char* action = toggle ? (isPlaying ? "pause" : "play") :
+                       (button == NEXT_TRACK ? "next" : "previous");
+  WiFiClientSecure client;
+  configureTLS(client);
+  HTTPClient http;
+  if (!http.begin(client, String("https://api.spotify.com/v1/me/player/") + action)) {
+    Serial.println("Playback HTTPS setup failed");
+    return;
+  }
+  http.setTimeout(6000);
+  const char* headers[] = {"Retry-After"};
+  http.collectHeaders(headers, 1);
+  http.addHeader("Authorization", "Bearer " + spotifyAccessToken);
+  http.addHeader("Content-Length", "0");
+  int status = http.sendRequest(toggle ? "PUT" : "POST");
+  Serial.printf("Spotify %s HTTP: %d\n", action, status);
+  if (status == 429) respectRateLimit(http);
+  http.end();
+  if (status == 200 || status == 204) {
+    if (toggle) {
+      progressAtSync = currentProgress();
+      progressSyncMillis = millis();
+      isPlaying = !isPlaying;
+      if (!isPlaying && displayMode == COMBINED) showWeatherOnly();
+      if (hasTrack) {
+        drawPlaybackHeading();
+        scrollStart = millis();
+      }
+    }
+    nextPollAt = millis() + 450;
+  } else if (status == 401) {
+    tokenValid = false;
+    nextTokenAttempt = 0;
+    Serial.println("Refreshing login. Retry the button after refresh.");
+  } else if (status == 403) {
+    Serial.println("Check Premium, playback permissions and device restrictions");
+  } else if (status == 404) {
+    Serial.println("Start Spotify on a phone or computer first");
+  }
+}
 
 void fetchSpotify() {
 
@@ -1030,7 +1144,9 @@ void fetchSpotify() {
 
   if (status == 204) {
     http.end();
-    showWeatherOnly();
+    isPlaying = false;
+    if (displayMode == MUSIC_ONLY) showStatus("No active playback");
+    else showWeatherOnly();
     return;
   }
 
@@ -1049,16 +1165,8 @@ void fetchSpotify() {
   }
 
   if (status == 429) {
-
-    uint32_t retry =
-      http.header("Retry-After").toInt();
-
-    if (retry == 0) retry = 60;
-
+    respectRateLimit(http);
     http.end();
-
-    nextPollAt =
-      millis() + retry * 1000UL;
 
     Serial.println("Spotify rate limited");
     return;
@@ -1081,10 +1189,12 @@ void fetchSpotify() {
 
   JsonVariant track = doc["item"];
 
-  if (!(doc["is_playing"] | false) || track.isNull() ||
-      !track["name"].is<const char*>()) {
-
-    showWeatherOnly();
+  bool newPlaying = doc["is_playing"] | false;
+  if (displayMode == WEATHER_ONLY || (!newPlaying && displayMode == COMBINED) ||
+      track.isNull() || !track["name"].is<const char*>()) {
+    isPlaying = newPlaying;
+    if (displayMode == MUSIC_ONLY) showStatus("No active playback");
+    else showWeatherOnly();
     return;
   }
 
@@ -1108,9 +1218,6 @@ void fetchSpotify() {
   String newArt = chooseArtwork(
     track["album"]["images"].as<JsonArray>(), smallArt
   );
-
-  bool newPlaying =
-    doc["is_playing"] | false;
 
   uint32_t newProgress =
     doc["progress_ms"] | 0UL;
@@ -1136,6 +1243,7 @@ void fetchSpotify() {
   albumName = newAlbum;
   artworkURL = newArt;
 
+  bool playbackChanged = isPlaying != newPlaying;
   isPlaying = newPlaying;
 
   progressAtSync = min(
@@ -1149,6 +1257,8 @@ void fetchSpotify() {
   if (!hasTrack) {
     drawBaseScreen();
     hasTrack = true;
+  } else if (playbackChanged) {
+    drawPlaybackHeading();
   }
 
   if (redrawText) {
@@ -1192,6 +1302,13 @@ void fetchSpotify() {
 void setup() {
 
   Serial.begin(115200);
+  for (uint8_t pin : BUTTON_PINS) pinMode(pin, INPUT_PULLUP);
+  analogReadResolution(12);
+  analogSetPinAttenuation(POT_PIN, ADC_11db);
+  presses = xQueueCreate(8, sizeof(uint8_t));
+  if (!presses || xTaskCreate(sampleControls, "controls", 4096, nullptr, 2, nullptr) != pdPASS) {
+    Serial.println("Controls unavailable");
+  }
 
   SPI.begin(
     TFT_SCLK, -1, TFT_MOSI, TFT_CS
@@ -1258,6 +1375,10 @@ void setup() {
 void loop() {
 
   uint32_t now = millis();
+  uint8_t button = 255;
+  if (presses && xQueueReceive(presses, &button, 0) && button == MODE_BUTTON) {
+    cycleMode();
+  }
 
   // Keep the dashboard visible even when Spotify or Wi-Fi is unavailable.
   if (now - lastClockDraw >= 1000UL) {
@@ -1313,7 +1434,7 @@ void loop() {
     float oldWind = weatherWind;
     int oldCode = weatherCode;
     lastWeatherSucceeded = fetchWeather();
-    if (lastWeatherSucceeded && (!wasAvailable ||
+    if (displayMode != MUSIC_ONLY && lastWeatherSucceeded && (!wasAvailable ||
         oldTemperature != weatherTemperature || oldHumidity != weatherHumidity ||
         oldWind != weatherWind || oldCode != weatherCode)) {
       if (!wasAvailable) {
@@ -1349,8 +1470,13 @@ void loop() {
     }
   }
 
-  // Fetch playback if we have a valid token
-  if (tokenValid &&
+  if (rateLimitUntil && (int32_t)(millis() - rateLimitUntil) >= 0) rateLimitUntil = 0;
+  if (button < MODE_BUTTON && tokenValid && !rateLimitUntil) {
+    sendPlaybackCommand(button);
+  }
+
+  // Keep play/pause state current even in weather mode.
+  if (tokenValid && !rateLimitUntil &&
       (nextPollAt == 0 ||
        (int32_t)(millis() - nextPollAt) >= 0)) {
 

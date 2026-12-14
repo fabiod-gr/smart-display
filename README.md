@@ -20,6 +20,39 @@ While music plays, the left half shows the clock and current weather. The right 
 | MOSI | 11 |
 | SCLK | 12 |
 
+## Buttons and display modes
+
+Wire each normally open momentary switch between its GPIO and GND. The sketch enables internal pull-ups. Press and release once per command.
+
+| ESP32-S3 pin | Button |
+| --- | --- |
+| GPIO 4 | Previous track |
+| GPIO 5 | Pause or resume |
+| GPIO 6 | Next track |
+| GPIO 7 | Cycle display mode |
+
+The display starts in combined mode. GPIO 7 cycles through these views in order.
+
+1. **Spotify and weather** shows both panels while music plays and expands the weather when playback pauses or stops.
+2. **Spotify only** shows a larger cover, song details and a full-width progress bar. A paused track stays visible if Spotify still reports it.
+3. **Weather only** keeps the clock and forecast panel full screen. The music buttons still work.
+
+### Enable playback controls
+
+Spotify [playback control](https://developer.spotify.com/documentation/web-api/reference/pause-a-users-playback) requires Premium and an active Spotify device. Start playback on your phone or computer first. The ESP32 controls that device over Wi-Fi.
+
+If you previously set up the read-only display, run `python tools/spotify_auth/authorize.py` again and approve `user-modify-playback-state`. Copy the new `refresh_token` from `tools/spotify_auth/tokens.json` into `INITIAL_REFRESH_TOKEN` in `SpotifyAndWeather/secrets.h`. Check that the client IDs match and upload the sketch again. A read-only token can still display songs even when button commands fail.
+
+Serial Monitor at 115200 baud reports each command. HTTP 204 means accepted. For 403 check the account, authorization and playback restrictions. For 404 start playback on a Spotify device. For 429 wait for Spotify's retry interval.
+
+### Brightness knob
+
+Use a 10 kΩ linear potentiometer. Connect one outer terminal to **3V3**, the center wiper to **GPIO 1** and the other outer terminal to **GND**. Swap the outer terminals if you want to reverse the direction.
+
+**GPIO 13** outputs a 5 kHz active-high PWM signal. Connect it to a 3.3 V compatible backlight control input on the display or an external backlight driver with a shared ground. Check the module's pinout first. A raw LED supply pin needs a suitable driver and current limiting. Do not power the backlight directly from a GPIO or connect the GPIO to a pin tied to the supply. A backlight wired permanently to power stays at full brightness.
+
+The knob keeps a small minimum brightness so the screen remains visible. Change `BACKLIGHT_PIN` in the sketch if your driver uses a different pin.
+
 ### Missing album art
 
 The display tries the preferred cover and then a smaller version if available. If both fail, check Serial Monitor at 115200 baud for the artwork HTTP status, transfer errors or JPEG decoder result. A JPEG render result of 0 means success.

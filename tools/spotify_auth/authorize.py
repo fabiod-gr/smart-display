@@ -17,7 +17,7 @@ import requests
 CLIENT_ID = input("Enter Spotify Client ID: ").strip()
 
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
-SCOPE = "user-read-currently-playing"
+SCOPE = "user-read-currently-playing user-modify-playback-state"
 
 AUTH_URL = "https://accounts.spotify.com/authorize"
 TOKEN_URL = "https://accounts.spotify.com/api/token"
