@@ -66,6 +66,24 @@ const uint32_t ART_RETRY_MS = 60000;
 
 const size_t MAX_JPEG_BYTES = 160000;
 
+// Weather location and local time zone (currently Atlanta, US Eastern).
+const float WEATHER_LATITUDE = 33.7490;
+const float WEATHER_LONGITUDE = -84.3880;
+const char* WEATHER_CITY = "Atlanta";
+const char* LOCAL_TIME_ZONE = "EST5EDT,M3.2.0/2,M11.1.0/2";
+const uint32_t WEATHER_INTERVAL_MS = 900000;
+const uint32_t WEATHER_RETRY_MS = 60000;
+
+float weatherTemperature = 0;
+float weatherHumidity = 0;
+float weatherWind = 0;
+int weatherCode = -1;
+bool weatherAvailable = false;
+uint32_t lastWeatherAttempt = 0;
+uint32_t lastClockDraw = 0;
+bool weatherAttempted = false;
+bool lastWeatherSucceeded = false;
+
 // ========================================
 // 4. AUTHENTICATION VARIABLES
 // ========================================
@@ -124,8 +142,8 @@ String lastStatus;
 
 bool synchronizeTime() {
 
-  configTime(
-    0, 0,
+  configTzTime(
+    LOCAL_TIME_ZONE,
     "pool.ntp.org",
     "time.google.com"
   );
@@ -196,9 +214,18 @@ void loadRefreshToken() {
       spotifyStorage.getString("refresh", "");
   }
 
-  if (spotifyRefreshToken.isEmpty()) {
+  String initialToken = INITIAL_REFRESH_TOKEN;
+  String savedInitial = nvsReady
+    ? spotifyStorage.getString("bootstrap", "") : "";
+  bool initialConfigured = !initialToken.isEmpty() &&
+    initialToken != "YOUR_SPOTIFY_REFRESH_TOKEN";
+
+  // A changed bootstrap credential replaces the saved token.
+  // Otherwise retain any refresh token rotated by Spotify.
+  if (initialConfigured &&
+      (spotifyRefreshToken.isEmpty() || initialToken != savedInitial)) {
     spotifyRefreshToken =
-      INITIAL_REFRESH_TOKEN;
+      initialToken;
   }
 
   Serial.println(
@@ -360,16 +387,14 @@ bool refreshSpotifyToken() {
       spotifyRefreshToken = replacement;
       Serial.println("Refresh token updated in NVS");
     }
-  } else if (nvsReady) {
-    // Persist the initial token if needed.
-    if (spotifyStorage.getString(
-          "refresh", ""
-        ).isEmpty()) {
+  }
 
-      spotifyStorage.putString(
+  // Record the bootstrap value only after saving the working token.
+  // This lets a changed value in secrets.h replace an old NVS token.
+  if (nvsReady && spotifyStorage.putString(
         "refresh", spotifyRefreshToken
-      );
-    }
+      ) > 0) {
+    spotifyStorage.putString("bootstrap", INITIAL_REFRESH_TOKEN);
   }
 
   spotifyAccessToken = newAccessToken;
@@ -505,15 +530,93 @@ size_t drawUnicodeLine(
 // 12. BASE SCREEN
 // ========================================
 
+const char* weatherDescription(int code) {
+  switch (code) {
+    case 0: return "Clear";
+    case 1: case 2: return "Partly cloudy";
+    case 3: return "Cloudy";
+    case 45: case 48: return "Fog";
+    case 51: case 53: case 55: case 56: case 57: return "Drizzle";
+    case 61: case 63: case 65: case 66: case 67: return "Rain";
+    case 71: case 73: case 75: case 77: return "Snow";
+    case 80: case 81: case 82: return "Showers";
+    case 85: case 86: return "Snow showers";
+    case 95: case 96: case 99: return "Thunderstorm";
+    default: return "Unknown";
+  }
+}
+
+void drawDashboard() {
+  tft.fillRect(0, 0, 320, 33, BG);
+  tft.setTextWrap(false);
+  tft.setTextSize(1);
+  tft.setTextColor(WHITE);
+  tft.setCursor(10, 3);
+
+  time_t now = time(nullptr);
+  struct tm localTime;
+  char dateTime[40];
+  if (now >= 1700000000 && localtime_r(&now, &localTime) &&
+      strftime(dateTime, sizeof(dateTime), "%a %b %d %Y  %I:%M:%S %p", &localTime)) {
+    tft.print(dateTime);
+  } else {
+    tft.print("Waiting for time sync");
+  }
+
+  tft.setCursor(10, 18);
+  tft.setTextColor(GREEN);
+  if (weatherAvailable) {
+    tft.printf("%s %.0fF %s H:%.0f%% W:%.0fmph",
+      WEATHER_CITY, weatherTemperature, weatherDescription(weatherCode),
+      weatherHumidity, weatherWind);
+  } else {
+    tft.print("Weather unavailable");
+  }
+}
+
+bool fetchWeather() {
+  WiFiClientSecure client;
+  configureTLS(client);
+  HTTPClient http;
+  String url = String("https://api.open-meteo.com/v1/forecast?latitude=") +
+    String(WEATHER_LATITUDE, 4) + "&longitude=" + String(WEATHER_LONGITUDE, 4) +
+    "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
+    "&temperature_unit=fahrenheit&wind_speed_unit=mph&forecast_days=1";
+
+  if (!http.begin(client, url)) return false;
+  http.setTimeout(10000);
+  int status = http.GET();
+  if (status != HTTP_CODE_OK) {
+    Serial.printf("Weather HTTP: %d\n", status);
+    http.end();
+    return false;
+  }
+
+  String response = http.getString();
+  http.end();
+  JsonDocument doc;
+  DeserializationError error = deserializeJson(doc, response);
+  JsonObject current = doc["current"];
+  if (error || current["temperature_2m"].isNull() ||
+      current["relative_humidity_2m"].isNull() ||
+      current["wind_speed_10m"].isNull() || current["weather_code"].isNull()) {
+    Serial.println("Weather response incomplete");
+    return false;
+  }
+  weatherTemperature = current["temperature_2m"].as<float>();
+  weatherHumidity = current["relative_humidity_2m"].as<float>();
+  weatherWind = current["wind_speed_10m"].as<float>();
+  weatherCode = current["weather_code"].as<int>();
+  weatherAvailable = true;
+  return true;
+}
+
 void drawBaseScreen() {
 
   tft.fillScreen(BG);
   tft.setTextWrap(false);
 
-  tft.setTextColor(GREEN);
-  tft.setTextSize(2);
-  tft.setCursor(10, 9);
-  tft.print("NOW PLAYING");
+  drawDashboard();
 
   tft.drawFastHLine(
     10, 34, 300, GRAY
@@ -550,14 +653,16 @@ void showStatus(const String& message) {
 
   tft.fillScreen(BG);
 
+  drawDashboard();
+  tft.drawFastHLine(10, 34, 300, GRAY);
   tft.setTextColor(GREEN);
   tft.setTextSize(2);
-  tft.setCursor(10, 15);
+  tft.setCursor(10, 45);
   tft.print("SPOTIFY");
 
   tft.setTextColor(WHITE);
   tft.setTextSize(1);
-  tft.setCursor(10, 70);
+  tft.setCursor(10, 80);
   tft.print(message);
 }
 
@@ -1195,6 +1300,12 @@ void loop() {
 
   uint32_t now = millis();
 
+  // Keep the dashboard visible even when Spotify or Wi-Fi is unavailable.
+  if (now - lastClockDraw >= 1000UL) {
+    lastClockDraw = now;
+    drawDashboard();
+  }
+
   // Wi-Fi reconnection
   if (WiFi.status() != WL_CONNECTED) {
 
@@ -1206,12 +1317,6 @@ void loop() {
     }
 
     delay(50);
-    return;
-  }
-
-  if (authorizationRequired) {
-    showStatus("Reauthorize Spotify");
-    delay(100);
     return;
   }
 
@@ -1228,6 +1333,21 @@ void loop() {
       synchronizeTime();
     }
 
+    delay(100);
+    return;
+  }
+
+  uint32_t weatherInterval = lastWeatherSucceeded
+    ? WEATHER_INTERVAL_MS : WEATHER_RETRY_MS;
+  if (!weatherAttempted || now - lastWeatherAttempt >= weatherInterval) {
+    weatherAttempted = true;
+    lastWeatherAttempt = now;
+    lastWeatherSucceeded = fetchWeather();
+    drawDashboard();
+  }
+
+  if (authorizationRequired) {
+    showStatus("Reauthorize Spotify");
     delay(100);
     return;
   }

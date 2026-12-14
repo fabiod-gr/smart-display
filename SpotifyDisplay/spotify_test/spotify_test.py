@@ -1,11 +1,13 @@
 import base64
 import hashlib
+import json
 import secrets
 import threading
 import urllib.parse
 import webbrowser
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 import requests
 
 # ----------------------------------------
@@ -153,6 +155,16 @@ def main():
 
     tokens = token_response.json()
     access_token = tokens["access_token"]
+    refresh_token = tokens.get("refresh_token")
+    if not refresh_token:
+        raise RuntimeError("Spotify did not return a refresh token.")
+
+    token_file = Path(__file__).with_name("tokens.json")
+    token_file.write_text(
+        json.dumps({"refresh_token": refresh_token, "client_id": CLIENT_ID}, indent=2),
+        encoding="utf-8"
+    )
+    print("Refresh token saved locally to tokens.json.")
     print("Spotify authorization successful!")
 
     # ------------------------------------
