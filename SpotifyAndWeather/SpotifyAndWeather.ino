@@ -695,7 +695,7 @@ void drawDashboard() {
   tft.setTextSize(1);
   tft.setTextColor(ACCENT);
   tft.setCursor(8, 8);
-  tft.print(displayMode == WEATHER_ONLY ? "WEATHER ONLY" : "CLOCK & WEATHER");
+  tft.print(displayMode == WEATHER_ONLY ? "WEATHER" : "CLOCK & WEATHER");
   tft.drawFastHLine(8, fullWeather ? 121 : 88, fullWeather ? 304 : 143, GRAY);
   drawClock();
   drawWeatherPanel();
