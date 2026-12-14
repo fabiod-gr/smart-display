@@ -2,12 +2,14 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <Preferences.h>
 #include <SPI.h>
 #include <SPIFFS.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ILI9341.h>
 #include <TJpg_Decoder.h>
 #include <U8g2_for_Adafruit_GFX.h>
+#include <time.h>
 
 #include "secrets.h"
 
@@ -22,99 +24,391 @@
 #define TFT_SCLK  12
 
 Adafruit_ILI9341 tft(TFT_CS, TFT_DC, TFT_RST);
-
 U8G2_FOR_ADAFRUIT_GFX japaneseText;
 
 // ========================================
-// 2. DISPLAY COLORS AND LAYOUT
+// 2. COLORS AND DISPLAY LAYOUT
 // ========================================
 
-constexpr uint16_t BG = ILI9341_BLACK;
-constexpr uint16_t WHITE = ILI9341_WHITE;
-constexpr uint16_t GREEN = 0x07E0;
-constexpr uint16_t GRAY = 0x8410;
-constexpr uint16_t DIM = 0xBDF7;
-constexpr uint16_t YELLOW = ILI9341_YELLOW;
+#define BG     ILI9341_BLACK
+#define WHITE  ILI9341_WHITE
+#define GREEN  0x07E0
+#define GRAY   0x8410
+#define DIM    0xBDF7
 
-constexpr int ART_X = 8;
-constexpr int ART_Y = 43;
-constexpr int ART_SIZE = 160;
+const int ART_X = 8;
+const int ART_Y = 43;
+const int ART_SIZE = 160;
 
-constexpr int TEXT_X = 178;
-constexpr int TEXT_W = 134;
+const int TEXT_X = 178;
+const int TEXT_W = 134;
 
-constexpr int BAR_X = 10;
-constexpr int BAR_Y = 209;
-constexpr int BAR_W = 300;
+const int BAR_X = 10;
+const int BAR_Y = 209;
+const int BAR_W = 300;
 
 // ========================================
-// 3. SPOTIFY SETTINGS
+// 3. SPOTIFY CONFIGURATION
 // ========================================
 
-constexpr uint32_t POLL_MS = 10000;
-constexpr uint32_t WIFI_RETRY_MS = 10000;
-constexpr uint32_t ART_RETRY_MS = 60000;
-
-constexpr size_t MAX_JPEG_BYTES = 160000;
+const char* TOKEN_URL =
+  "https://accounts.spotify.com/api/token";
 
 const char* SPOTIFY_URL =
   "https://api.spotify.com/v1/me/player/currently-playing";
 
 const char* COVER_FILE = "/cover.jpg";
 
-unsigned long nextPollAt = 0;
-unsigned long lastWiFiAttempt = 0;
-unsigned long lastProgressDraw = 0;
-unsigned long lastArtAttempt = 0;
+const uint32_t POLL_MS = 5000;
+const uint32_t WIFI_RETRY_MS = 10000;
+const uint32_t TOKEN_RETRY_MS = 30000;
+const uint32_t ART_RETRY_MS = 60000;
+
+const size_t MAX_JPEG_BYTES = 160000;
 
 // ========================================
-// 4. PLAYBACK VARIABLES
+// 4. AUTHENTICATION VARIABLES
+// ========================================
+
+Preferences spotifyStorage;
+
+String spotifyAccessToken;
+String spotifyRefreshToken;
+
+uint32_t tokenReceivedAt = 0;
+uint32_t tokenLifetimeMs = 0;
+
+uint32_t nextTokenAttempt = 0;
+
+bool tokenValid = false;
+bool authorizationRequired = false;
+bool storageReady = false;
+bool nvsReady = false;
+
+// ========================================
+// 5. PLAYBACK VARIABLES
 // ========================================
 
 String trackId;
 String songTitle;
 String artistName;
 String albumName;
-String artworkURL;
 
+String artworkURL;
 String renderedArtURL;
-String lastStatus;
 
 uint32_t progressAtSync = 0;
 uint32_t durationMs = 0;
-
-unsigned long progressSyncMillis = 0;
+uint32_t progressSyncMillis = 0;
 
 bool isPlaying = false;
 bool hasTrack = false;
 bool artworkReady = false;
-bool storageReady = false;
 
-int prevBarWidth = -1;
-int prevElapsedSeconds = -1;
+uint32_t nextPollAt = 0;
+uint32_t lastWiFiAttempt = 0;
+uint32_t lastProgressDraw = 0;
+uint32_t lastArtAttempt = 0;
+
+int previousBarWidth = -1;
+int previousElapsedSecond = -1;
+
+String lastStatus;
 
 // ========================================
-// 5. UTF-8 TEXT HELPERS
+// 6. TIME AND TLS
 // ========================================
 
-// Determine how many bytes the next
-// UTF-8 character occupies.
+// Synchronize time before HTTPS
+// certificate verification.
 
-size_t utf8Bytes(uint8_t b) {
+bool synchronizeTime() {
 
-  if ((b & 0x80) == 0) return 1;
-  if ((b & 0xE0) == 0xC0) return 2;
-  if ((b & 0xF0) == 0xE0) return 3;
-  if ((b & 0xF8) == 0xF0) return 4;
+  configTime(
+    0, 0,
+    "pool.ntp.org",
+    "time.google.com"
+  );
+
+  struct tm timeInfo;
+
+  if (!getLocalTime(&timeInfo, 15000)) {
+    Serial.println("NTP synchronization failed");
+    return false;
+  }
+
+  Serial.println("System time synchronized");
+  return true;
+}
+
+// Configure a secure HTTPS client.
+// Requires a recent ESP32 Arduino core.
+
+void configureTLS(WiFiClientSecure& client) {
+  client.useBuiltinCACertBundle();
+  client.setTimeout(15000);
+}
+
+// ========================================
+// 7. URL ENCODING
+// ========================================
+
+String urlEncode(const String& value) {
+
+  String result;
+
+  const char* hex = "0123456789ABCDEF";
+
+  for (size_t i = 0; i < value.length(); i++) {
+
+    uint8_t c = (uint8_t)value[i];
+
+    if (
+      (c >= 'A' && c <= 'Z') ||
+      (c >= 'a' && c <= 'z') ||
+      (c >= '0' && c <= '9') ||
+      c == '-' || c == '_' ||
+      c == '.' || c == '~'
+    ) {
+      result += (char)c;
+    } else {
+      result += '%';
+      result += hex[c >> 4];
+      result += hex[c & 15];
+    }
+  }
+
+  return result;
+}
+
+// ========================================
+// 8. TOKEN STORAGE
+// ========================================
+
+void loadRefreshToken() {
+
+  nvsReady = spotifyStorage.begin(
+    "spotify", false
+  );
+
+  if (nvsReady) {
+    spotifyRefreshToken =
+      spotifyStorage.getString("refresh", "");
+  }
+
+  if (spotifyRefreshToken.isEmpty()) {
+    spotifyRefreshToken =
+      INITIAL_REFRESH_TOKEN;
+  }
+
+  Serial.println(
+    spotifyRefreshToken.isEmpty()
+      ? "No refresh token configured"
+      : "Refresh token loaded"
+  );
+}
+
+// ========================================
+// 9. CHECK TOKEN EXPIRATION
+// ========================================
+
+bool accessTokenNeedsRefresh() {
+
+  if (!tokenValid ||
+      spotifyAccessToken.isEmpty()) {
+    return true;
+  }
+
+  // Refresh approximately 60 seconds
+  // before the access token expires.
+
+  uint32_t safeLifetime =
+    tokenLifetimeMs > 60000UL
+      ? tokenLifetimeMs - 60000UL
+      : tokenLifetimeMs / 2;
+
+  return (uint32_t)(
+    millis() - tokenReceivedAt
+  ) >= safeLifetime;
+}
+
+// ========================================
+// 10. REFRESH SPOTIFY TOKEN
+// ========================================
+
+bool refreshSpotifyToken() {
+
+  if (authorizationRequired) return false;
+
+  if (WiFi.status() != WL_CONNECTED ||
+      spotifyRefreshToken.isEmpty()) {
+    return false;
+  }
+
+  Serial.println("Refreshing Spotify token...");
+
+  WiFiClientSecure client;
+  configureTLS(client);
+
+  HTTPClient http;
+
+  if (!http.begin(client, TOKEN_URL)) {
+    Serial.println("Token HTTP setup failed");
+    return false;
+  }
+
+  http.setTimeout(15000);
+
+  http.addHeader(
+    "Content-Type",
+    "application/x-www-form-urlencoded"
+  );
+
+  String body =
+    "grant_type=refresh_token";
+
+  body += "&refresh_token=" +
+    urlEncode(spotifyRefreshToken);
+
+  body += "&client_id=" +
+    urlEncode(SPOTIFY_CLIENT_ID);
+
+  int status = http.POST(body);
+
+  Serial.printf(
+    "Token refresh HTTP: %d\n",
+    status
+  );
+
+  if (status != 200) {
+
+    String errorBody = http.getString();
+    http.end();
+
+    if (status == 400 || status == 401) {
+
+      JsonDocument errorDoc;
+      deserializeJson(errorDoc, errorBody);
+
+      String errorCode =
+        errorDoc["error"] | "";
+
+      if (errorCode == "invalid_grant") {
+        authorizationRequired = true;
+        tokenValid = false;
+        spotifyAccessToken = "";
+
+        Serial.println(
+          "Refresh token rejected. "
+          "Spotify reauthorization required."
+        );
+      }
+    }
+
+    // Never print refresh credentials.
+    Serial.println("Token refresh unsuccessful");
+    return false;
+  }
+
+  String response = http.getString();
+  http.end();
+
+  JsonDocument doc;
+
+  DeserializationError error =
+    deserializeJson(doc, response);
+
+  if (error) {
+    Serial.println("Token JSON parsing failed");
+    return false;
+  }
+
+  String newAccessToken =
+    doc["access_token"] | "";
+
+  uint32_t expiresIn =
+    doc["expires_in"] | 0UL;
+
+  if (newAccessToken.isEmpty() ||
+      expiresIn == 0) {
+    Serial.println("Invalid token response");
+    return false;
+  }
+
+  // Save replacement refresh tokens
+  // whenever Spotify returns one.
+
+  String replacement =
+    doc["refresh_token"] | "";
+
+  if (!replacement.isEmpty() &&
+      replacement != spotifyRefreshToken) {
+
+    if (!nvsReady ||
+        spotifyStorage.putString(
+          "refresh", replacement
+        ) == 0) {
+
+      Serial.println(
+        "Cannot save rotated refresh token"
+      );
+
+      // Don't discard the newly returned
+      // token if persistence failed.
+      spotifyRefreshToken = replacement;
+    } else {
+      spotifyRefreshToken = replacement;
+      Serial.println("Refresh token updated in NVS");
+    }
+  } else if (nvsReady) {
+    // Persist the initial token if needed.
+    if (spotifyStorage.getString(
+          "refresh", ""
+        ).isEmpty()) {
+
+      spotifyStorage.putString(
+        "refresh", spotifyRefreshToken
+      );
+    }
+  }
+
+  spotifyAccessToken = newAccessToken;
+
+  tokenReceivedAt = millis();
+
+  uint64_t lifetime =
+    (uint64_t)expiresIn * 1000ULL;
+
+  tokenLifetimeMs = (uint32_t)min(
+    lifetime,
+    (uint64_t)0x7FFFFFFFULL
+  );
+
+  tokenValid = true;
+
+  Serial.println(
+    "Spotify access token refreshed!"
+  );
+
+  return true;
+}
+
+// ========================================
+// 11. UTF-8 TEXT HELPERS
+// ========================================
+
+size_t utf8Bytes(uint8_t c) {
+
+  if ((c & 0x80) == 0) return 1;
+  if ((c & 0xE0) == 0xC0) return 2;
+  if ((c & 0xF0) == 0xE0) return 3;
+  if ((c & 0xF8) == 0xF0) return 4;
 
   return 1;
 }
 
-// Find the largest complete UTF-8 prefix
-// that fits within the available width.
-
 size_t fittingEnd(
-  const String& str,
+  const String& text,
   size_t start,
   int maxWidth
 ) {
@@ -122,20 +416,17 @@ size_t fittingEnd(
   size_t pos = start;
   size_t good = start;
 
-  while (pos < str.length()) {
+  while (pos < text.length()) {
 
-    size_t n = utf8Bytes(
-      (uint8_t)str[pos]
-    );
+    size_t count =
+      utf8Bytes((uint8_t)text[pos]);
 
-    if (pos + n > str.length()) {
-      break;
-    }
+    if (pos + count > text.length()) break;
 
-    size_t candidateEnd = pos + n;
+    size_t next = pos + count;
 
     String candidate =
-      str.substring(start, candidateEnd);
+      text.substring(start, next);
 
     if (japaneseText.getUTF8Width(
           candidate.c_str()
@@ -143,56 +434,46 @@ size_t fittingEnd(
       break;
     }
 
-    good = candidateEnd;
-    pos = candidateEnd;
+    good = next;
+    pos = next;
   }
 
   return good;
 }
 
-// Draw one UTF-8 line without splitting
-// multibyte characters.
-//
-// Returns the byte position at which
-// the next line should continue.
-
 size_t drawUnicodeLine(
-  const String& str,
+  const String& text,
   size_t start,
   int x,
   int baseline,
-  int maxWidth,
+  int width,
   bool ellipsis
 ) {
 
-  if (start >= str.length()) {
-    return str.length();
+  if (start >= text.length()) {
+    return text.length();
   }
 
-  size_t end = fittingEnd(
-    str, start, maxWidth
-  );
+  size_t end =
+    fittingEnd(text, start, width);
 
-  String output = str.substring(
-    start, end
-  );
+  String output =
+    text.substring(start, end);
 
-  if (ellipsis && end < str.length()) {
+  if (ellipsis && end < text.length()) {
 
     while (
       output.length() &&
       japaneseText.getUTF8Width(
         (output + "...").c_str()
-      ) > maxWidth
+      ) > width
     ) {
 
       size_t pos = 0;
       size_t last = 0;
 
       while (pos < output.length()) {
-
         last = pos;
-
         pos += utf8Bytes(
           (uint8_t)output[pos]
         );
@@ -205,20 +486,14 @@ size_t drawUnicodeLine(
   }
 
   japaneseText.drawUTF8(
-    x,
-    baseline,
-    output.c_str()
+    x, baseline, output.c_str()
   );
 
-  // Prevent a character wider than
-  // the available area from stalling.
-
   if (end == start) {
-
     return min(
-      str.length(),
+      text.length(),
       start + utf8Bytes(
-        (uint8_t)str[start]
+        (uint8_t)text[start]
       )
     );
   }
@@ -227,7 +502,7 @@ size_t drawUnicodeLine(
 }
 
 // ========================================
-// 6. DRAW MAIN SCREEN
+// 12. BASE SCREEN
 // ========================================
 
 void drawBaseScreen() {
@@ -235,18 +510,15 @@ void drawBaseScreen() {
   tft.fillScreen(BG);
   tft.setTextWrap(false);
 
-  // Header
-  tft.setTextSize(2);
   tft.setTextColor(GREEN);
+  tft.setTextSize(2);
   tft.setCursor(10, 9);
   tft.print("NOW PLAYING");
 
-  // Divider
   tft.drawFastHLine(
     10, 34, 300, GRAY
   );
 
-  // Album artwork border
   tft.drawRect(
     ART_X - 1,
     ART_Y - 1,
@@ -255,37 +527,21 @@ void drawBaseScreen() {
     GRAY
   );
 
-  // Artwork background
   tft.fillRect(
-    ART_X,
-    ART_Y,
-    ART_SIZE,
-    ART_SIZE,
-    BG
+    BAR_X, BAR_Y, BAR_W, 7, GRAY
   );
 
-  // Progress bar background
-  tft.fillRect(
-    BAR_X,
-    BAR_Y,
-    BAR_W,
-    7,
-    GRAY
-  );
-
-  prevBarWidth = -1;
-  prevElapsedSeconds = -1;
-
-  lastStatus = "";
+  previousBarWidth = -1;
+  previousElapsedSecond = -1;
 }
 
 // ========================================
-// 7. STATUS SCREEN
+// 13. STATUS SCREEN
 // ========================================
 
 void showStatus(const String& message) {
 
-  if (!hasTrack && lastStatus == message) {
+  if (!hasTrack && message == lastStatus) {
     return;
   }
 
@@ -294,39 +550,32 @@ void showStatus(const String& message) {
 
   tft.fillScreen(BG);
 
-  tft.setTextSize(2);
   tft.setTextColor(GREEN);
+  tft.setTextSize(2);
   tft.setCursor(10, 15);
   tft.print("SPOTIFY");
 
-  tft.setTextSize(1);
   tft.setTextColor(WHITE);
+  tft.setTextSize(1);
   tft.setCursor(10, 70);
   tft.print(message);
 }
 
 // ========================================
-// 8. DRAW SONG INFORMATION
+// 14. DRAW SONG TEXT
 // ========================================
 
 void drawSongText() {
 
-  // Clear only the text region.
   tft.fillRect(
-    TEXT_X,
-    42,
-    TEXT_W,
-    159,
-    BG
+    TEXT_X, 42, TEXT_W, 159, BG
   );
 
-  // SONG LABEL
   tft.setTextSize(1);
   tft.setTextColor(DIM);
   tft.setCursor(TEXT_X, 46);
   tft.print("SONG");
 
-  // Japanese-compatible song title
   japaneseText.setFont(
     u8g2_font_unifont_t_japanese2
   );
@@ -334,202 +583,135 @@ void drawSongText() {
   japaneseText.setForegroundColor(WHITE);
 
   size_t next = drawUnicodeLine(
-    songTitle,
-    0,
-    TEXT_X,
-    76,
-    TEXT_W,
-    false
+    songTitle, 0,
+    TEXT_X, 76, TEXT_W, false
   );
 
-  // Second title line if necessary
   if (next < songTitle.length()) {
 
     drawUnicodeLine(
-      songTitle,
-      next,
-      TEXT_X,
-      94,
-      TEXT_W,
-      true
+      songTitle, next,
+      TEXT_X, 94, TEXT_W, true
     );
   }
 
-  // ARTIST LABEL
   tft.setTextColor(DIM);
   tft.setCursor(TEXT_X, 109);
   tft.print("ARTIST");
 
-  // Japanese-compatible artist name
   japaneseText.setForegroundColor(GREEN);
 
   drawUnicodeLine(
-    artistName,
-    0,
-    TEXT_X,
-    133,
-    TEXT_W,
-    true
+    artistName, 0,
+    TEXT_X, 133, TEXT_W, true
   );
 
-  // ALBUM LABEL
   tft.setTextColor(DIM);
   tft.setCursor(TEXT_X, 145);
   tft.print("ALBUM");
 
-  // Japanese-compatible album name
   japaneseText.setForegroundColor(WHITE);
 
   drawUnicodeLine(
-    albumName,
-    0,
-    TEXT_X,
-    169,
-    TEXT_W,
-    true
+    albumName, 0,
+    TEXT_X, 169, TEXT_W, true
   );
 
-  // PLAYBACK STATUS
-  tft.setTextColor(
-    isPlaying ? GREEN : DIM
-  );
-
+  tft.setTextColor(isPlaying ? GREEN : DIM);
   tft.setCursor(TEXT_X, 186);
-
-  tft.print(
-    isPlaying ? "PLAYING" : "PAUSED"
-  );
+  tft.print(isPlaying ? "PLAYING" : "PAUSED");
 }
 
 // ========================================
-// 9. PLAYBACK PROGRESS
+// 15. PLAYBACK PROGRESS
 // ========================================
 
 uint32_t currentProgress() {
 
-  uint64_t position = progressAtSync;
+  uint64_t pos = progressAtSync;
 
   if (isPlaying) {
-
-    position += (uint32_t)(
+    pos += (uint32_t)(
       millis() - progressSyncMillis
     );
   }
 
   return (uint32_t)min(
-    position,
-    (uint64_t)durationMs
+    pos, (uint64_t)durationMs
   );
 }
 
 void drawProgress(bool force = false) {
 
-  if (!hasTrack) {
-    return;
-  }
+  if (!hasTrack) return;
 
   uint32_t progress = currentProgress();
 
   int barWidth = 0;
 
   if (durationMs > 0) {
-
     barWidth = (int)(
       (uint64_t)progress * BAR_W /
       durationMs
     );
   }
 
-  barWidth = constrain(
-    barWidth, 0, BAR_W
-  );
+  barWidth = constrain(barWidth, 0, BAR_W);
 
-  // Update only the part of the progress
-  // bar that has changed.
-
-  if (
-    force ||
-    prevBarWidth < 0 ||
-    barWidth < prevBarWidth
-  ) {
+  if (force || previousBarWidth < 0 ||
+      barWidth < previousBarWidth) {
 
     tft.fillRect(
-      BAR_X,
-      BAR_Y,
-      BAR_W,
-      7,
-      GRAY
+      BAR_X, BAR_Y, BAR_W, 7, GRAY
     );
 
     if (barWidth > 0) {
-
       tft.fillRect(
-        BAR_X,
-        BAR_Y,
-        barWidth,
-        7,
-        GREEN
+        BAR_X, BAR_Y, barWidth, 7, GREEN
       );
     }
 
-  } else if (barWidth > prevBarWidth) {
+  } else if (barWidth > previousBarWidth) {
 
     tft.fillRect(
-      BAR_X + prevBarWidth,
+      BAR_X + previousBarWidth,
       BAR_Y,
-      barWidth - prevBarWidth,
+      barWidth - previousBarWidth,
       7,
       GREEN
     );
   }
 
-  prevBarWidth = barWidth;
-
-  // Update the elapsed time only
-  // when the second changes.
+  previousBarWidth = barWidth;
 
   int seconds = progress / 1000;
 
-  if (
-    force ||
-    seconds != prevElapsedSeconds
-  ) {
+  if (force ||
+      seconds != previousElapsedSecond) {
 
-    prevElapsedSeconds = seconds;
+    previousElapsedSecond = seconds;
 
-    tft.fillRect(
-      10, 220, 300, 19, BG
-    );
+    tft.fillRect(10, 220, 300, 19, BG);
 
     char elapsed[16];
     char total[16];
 
     snprintf(
-      elapsed,
-      sizeof(elapsed),
+      elapsed, sizeof(elapsed),
       "%lu:%02lu",
-      (unsigned long)(
-        progress / 60000UL
-      ),
-      (unsigned long)(
-        (progress / 1000UL) % 60
-      )
+      (unsigned long)(progress / 60000UL),
+      (unsigned long)((progress / 1000UL) % 60)
     );
 
     snprintf(
-      total,
-      sizeof(total),
+      total, sizeof(total),
       "%lu:%02lu",
-      (unsigned long)(
-        durationMs / 60000UL
-      ),
-      (unsigned long)(
-        (durationMs / 1000UL) % 60
-      )
+      (unsigned long)(durationMs / 60000UL),
+      (unsigned long)((durationMs / 1000UL) % 60)
     );
 
-    tft.setTextSize(1);
     tft.setTextColor(WHITE);
+    tft.setTextSize(1);
 
     tft.setCursor(10, 224);
     tft.print(elapsed);
@@ -540,7 +722,7 @@ void drawProgress(bool force = false) {
 }
 
 // ========================================
-// 10. JPEG DECODER CALLBACK
+// 16. JPEG DRAW CALLBACK
 // ========================================
 
 bool jpegOutput(
@@ -551,63 +733,45 @@ bool jpegOutput(
   uint16_t* bitmap
 ) {
 
-  // The image must fit within
-  // the designated artwork area.
-
   if (
-    x < ART_X ||
-    y < ART_Y ||
+    x < ART_X || y < ART_Y ||
     x + w > ART_X + ART_SIZE ||
     y + h > ART_Y + ART_SIZE
   ) {
     return false;
   }
 
-  // Draw the RGB565 image block.
-  tft.drawRGBBitmap(
-    x, y, bitmap, w, h
-  );
-
+  tft.drawRGBBitmap(x, y, bitmap, w, h);
   return true;
 }
 
 // ========================================
-// 11. SELECT ALBUM ARTWORK
+// 17. SELECT ARTWORK URL
 // ========================================
 
 String chooseArtwork(JsonArray images) {
 
   String selected;
+  String fallback;
 
   int smallestSuitable = INT_MAX;
   int largestFallback = -1;
-
-  String fallback;
 
   for (JsonObject image : images) {
 
     int width = image["width"] | 0;
     String url = image["url"] | "";
 
-    if (url.isEmpty()) {
-      continue;
-    }
+    if (url.isEmpty()) continue;
 
-    // Prefer the smallest image at
-    // least as wide as our artwork area.
-
-    if (
-      width >= ART_SIZE &&
-      width < smallestSuitable
-    ) {
+    if (width >= ART_SIZE &&
+        width < smallestSuitable) {
 
       selected = url;
       smallestSuitable = width;
     }
 
-    // Keep the largest image as fallback.
     if (width > largestFallback) {
-
       largestFallback = width;
       fallback = url;
     }
@@ -619,7 +783,7 @@ String chooseArtwork(JsonArray images) {
 }
 
 // ========================================
-// 12. DOWNLOAD ALBUM ARTWORK
+// 18. DOWNLOAD ARTWORK
 // ========================================
 
 bool downloadArtwork(const String& url) {
@@ -629,15 +793,9 @@ bool downloadArtwork(const String& url) {
   }
 
   WiFiClientSecure client;
-
-  // Temporary development setting only.
-  client.setInsecure();
+  configureTLS(client);
 
   HTTPClient http;
-
-  http.setFollowRedirects(
-    HTTPC_STRICT_FOLLOW_REDIRECTS
-  );
 
   if (!http.begin(client, url)) {
     return false;
@@ -648,59 +806,42 @@ bool downloadArtwork(const String& url) {
   int status = http.GET();
 
   Serial.printf(
-    "Artwork HTTP: %d\n",
-    status
+    "Artwork HTTP: %d\n", status
   );
 
-  if (status != HTTP_CODE_OK) {
-
+  if (status != 200) {
     http.end();
     return false;
   }
 
   int contentLength = http.getSize();
 
-  // Reject unexpectedly large files.
-  if (contentLength > (int)MAX_JPEG_BYTES) {
+  // Only accept a response whose size
+  // is known and below our limit.
 
-    Serial.println(
-      "Artwork exceeds download limit"
-    );
+  if (contentLength <= 0 ||
+      contentLength > (int)MAX_JPEG_BYTES) {
 
+    Serial.println("Unsupported artwork size");
     http.end();
     return false;
   }
 
-  File output = SPIFFS.open(
-    COVER_FILE, "w"
-  );
+  File file = SPIFFS.open(COVER_FILE, "w");
 
-  if (!output) {
-
+  if (!file) {
     http.end();
     return false;
   }
 
-  int bytes = http.writeToStream(&output);
+  int bytes = http.writeToStream(&file);
 
-  output.close();
+  file.close();
   http.end();
 
-  if (
-    bytes <= 0 ||
-    bytes > (int)MAX_JPEG_BYTES ||
-    (
-      contentLength >= 0 &&
-      bytes != contentLength
-    )
-  ) {
-
+  if (bytes != contentLength) {
     SPIFFS.remove(COVER_FILE);
-
-    Serial.println(
-      "Artwork incomplete or oversized"
-    );
-
+    Serial.println("Artwork incomplete");
     return false;
   }
 
@@ -713,30 +854,24 @@ bool downloadArtwork(const String& url) {
 }
 
 // ========================================
-// 13. DRAW ALBUM ARTWORK
+// 19. RENDER ARTWORK
 // ========================================
 
 void drawArtwork() {
 
   tft.fillRect(
-    ART_X,
-    ART_Y,
-    ART_SIZE,
-    ART_SIZE,
+    ART_X, ART_Y,
+    ART_SIZE, ART_SIZE,
     BG
   );
 
   if (!artworkReady) {
 
-    tft.setTextSize(1);
     tft.setTextColor(DIM);
-
-    tft.setCursor(
-      ART_X + 15,
-      ART_Y + 75
-    );
-
+    tft.setTextSize(1);
+    tft.setCursor(ART_X + 12, ART_Y + 75);
     tft.print("Artwork unavailable");
+
     return;
   }
 
@@ -744,24 +879,13 @@ void drawArtwork() {
   uint16_t height = 0;
 
   JRESULT result = TJpgDec.getFsJpgSize(
-    &width,
-    &height,
-    COVER_FILE
+    &width, &height, COVER_FILE
   );
 
   if (result != JDR_OK) {
-
-    Serial.printf(
-      "JPEG size error: %d\n",
-      result
-    );
-
     artworkReady = false;
     return;
   }
-
-  // Supported decoder scale factors:
-  // 1, 2, 4, and 8.
 
   int scale = 1;
 
@@ -772,7 +896,6 @@ void drawArtwork() {
       (height + scale - 1) / scale > ART_SIZE
     )
   ) {
-
     scale *= 2;
   }
 
@@ -782,40 +905,28 @@ void drawArtwork() {
   int displayH =
     (height + scale - 1) / scale;
 
-  if (
-    displayW > ART_SIZE ||
-    displayH > ART_SIZE
-  ) {
-
-    Serial.println(
-      "Image dimensions too large"
-    );
+  if (displayW > ART_SIZE ||
+      displayH > ART_SIZE) {
 
     artworkReady = false;
     return;
   }
 
-  // Center the image inside its region.
-  int drawX = ART_X +
-    (ART_SIZE - displayW) / 2;
+  int drawX =
+    ART_X + (ART_SIZE - displayW) / 2;
 
-  int drawY = ART_Y +
-    (ART_SIZE - displayH) / 2;
+  int drawY =
+    ART_Y + (ART_SIZE - displayH) / 2;
 
   TJpgDec.setJpgScale(scale);
 
   result = TJpgDec.drawFsJpg(
-    drawX,
-    drawY,
-    COVER_FILE
+    drawX, drawY, COVER_FILE
   );
 
   Serial.printf(
-    "JPEG render: %d (%ux%u scaled 1/%d)\n",
-    result,
-    width,
-    height,
-    scale
+    "JPEG render result: %d\n",
+    result
   );
 
   if (result != JDR_OK) {
@@ -824,171 +935,114 @@ void drawArtwork() {
 }
 
 // ========================================
-// 14. FETCH SPOTIFY PLAYBACK
+// 20. FETCH SPOTIFY PLAYBACK
 // ========================================
 
 void fetchSpotify() {
 
-  WiFiClientSecure client;
+  if (!tokenValid) return;
 
-  // Temporary prototype setting.
-  client.setInsecure();
+  WiFiClientSecure client;
+  configureTLS(client);
 
   HTTPClient http;
 
   if (!http.begin(client, SPOTIFY_URL)) {
-
-    Serial.println(
-      "Spotify HTTP setup failed"
-    );
-
+    Serial.println("Spotify HTTP setup failed");
     return;
   }
 
-  const char* responseHeaders[] = {
-    "Retry-After"
-  };
-
-  http.collectHeaders(
-    responseHeaders, 1
-  );
-
   http.setTimeout(10000);
+
+  const char* headers[] = {"Retry-After"};
+  http.collectHeaders(headers, 1);
 
   http.addHeader(
     "Authorization",
-    String("Bearer ") +
-    SPOTIFY_ACCESS_TOKEN
+    "Bearer " + spotifyAccessToken
   );
 
   int status = http.GET();
 
-  Serial.printf(
-    "Spotify HTTP: %d\n",
-    status
-  );
+  Serial.printf("Spotify HTTP: %d\n", status);
 
-  // No current playback
   if (status == 204) {
-
     http.end();
-
-    showStatus(
-      "No current Spotify playback"
-    );
-
+    showStatus("No active Spotify playback");
     return;
   }
 
-  // Expired access token
   if (status == 401) {
-
     http.end();
 
-    showStatus(
-      "Access token expired"
-    );
+    // Access token was rejected.
+    // Attempt to refresh on the next loop.
+    tokenValid = false;
+    spotifyAccessToken = "";
+    nextTokenAttempt = 0;
+    nextPollAt = millis() + 1000;
 
-    nextPollAt =
-      millis() + 60000UL;
-
+    Serial.println("Access token rejected");
     return;
   }
 
-  // API rate limit
   if (status == 429) {
 
-    unsigned long retrySeconds =
+    uint32_t retry =
       http.header("Retry-After").toInt();
 
-    if (!retrySeconds) {
-      retrySeconds = 60;
-    }
+    if (retry == 0) retry = 60;
 
     http.end();
 
     nextPollAt =
-      millis() + retrySeconds * 1000UL;
+      millis() + retry * 1000UL;
 
-    Serial.printf(
-      "Rate limited; retry after %lu s\n",
-      retrySeconds
-    );
-
+    Serial.println("Spotify rate limited");
     return;
   }
 
   if (status != 200) {
-
     http.end();
-
-    Serial.println(
-      "Spotify request failed"
-    );
-
     return;
   }
 
-  // Read JSON response
   String response = http.getString();
   http.end();
 
   JsonDocument doc;
 
-  DeserializationError error =
-    deserializeJson(doc, response);
-
-  if (error) {
-
-    Serial.printf(
-      "JSON error: %s\n",
-      error.c_str()
-    );
-
+  if (deserializeJson(doc, response)) {
+    Serial.println("Spotify JSON error");
     return;
   }
 
   JsonVariant track = doc["item"];
 
-  if (
-    track.isNull() ||
-    !track["name"].is<const char*>()
-  ) {
+  if (track.isNull() ||
+      !track["name"].is<const char*>()) {
 
-    showStatus(
-      "No music track available"
-    );
-
+    showStatus("No music track available");
     return;
   }
 
-  // Retrieve song information
-  String newId =
-    track["id"] | "";
-
-  String newTitle =
-    track["name"] | "";
-
-  String newAlbum =
-    track["album"]["name"] | "";
+  String newId = track["id"] | "";
+  String newTitle = track["name"] | "";
+  String newAlbum = track["album"]["name"] | "";
 
   String newArtist;
 
-  for (
-    JsonObject artist :
-    track["artists"].as<JsonArray>()
-  ) {
+  for (JsonObject artist :
+       track["artists"].as<JsonArray>()) {
 
     if (newArtist.length()) {
       newArtist += ", ";
     }
 
-    newArtist +=
-      artist["name"].as<String>();
+    newArtist += artist["name"].as<String>();
   }
 
-  // Get album artwork URL
-  String newArtworkURL = chooseArtwork(
+  String newArt = chooseArtwork(
     track["album"]["images"].as<JsonArray>()
   );
 
@@ -1001,7 +1055,6 @@ void fetchSpotify() {
   uint32_t newDuration =
     track["duration_ms"] | 0UL;
 
-  // Determine which regions need updating.
   bool redrawText =
     !hasTrack ||
     newId != trackId ||
@@ -1010,58 +1063,47 @@ void fetchSpotify() {
     newAlbum != albumName ||
     newPlaying != isPlaying;
 
-  bool newArtwork =
+  bool artChanged =
     !hasTrack ||
-    newArtworkURL != renderedArtURL;
+    newArt != renderedArtURL;
 
-  // Store current playback information.
   trackId = newId;
   songTitle = newTitle;
   artistName = newArtist;
   albumName = newAlbum;
-  artworkURL = newArtworkURL;
+  artworkURL = newArt;
 
   isPlaying = newPlaying;
 
   progressAtSync = min(
-    newProgress,
-    newDuration
+    newProgress, newDuration
   );
 
   durationMs = newDuration;
-
   progressSyncMillis = millis();
 
-  // Draw interface if this is a new track.
   if (!hasTrack) {
-
     drawBaseScreen();
     hasTrack = true;
   }
 
-  // Redraw text only when necessary.
   if (redrawText) {
     drawSongText();
   }
 
-  // Retry artwork after failure.
-  bool retryArtwork =
+  bool retryArt =
     !artworkReady &&
     millis() - lastArtAttempt >= ART_RETRY_MS;
 
-  if (newArtwork || retryArtwork) {
+  if (artChanged || retryArt) {
 
     lastArtAttempt = millis();
-    renderedArtURL = newArtworkURL;
+    renderedArtURL = newArt;
 
-    artworkReady = downloadArtwork(
-      newArtworkURL
-    );
-
+    artworkReady = downloadArtwork(newArt);
     drawArtwork();
   }
 
-  // Synchronize playback progress.
   drawProgress(true);
 
   Serial.print("Song: ");
@@ -1072,104 +1114,92 @@ void fetchSpotify() {
 }
 
 // ========================================
-// 15. SETUP
+// 21. SETUP
 // ========================================
 
 void setup() {
 
   Serial.begin(115200);
 
-  // Initialize SPI
   SPI.begin(
-    TFT_SCLK,
-    -1,
-    TFT_MOSI,
-    TFT_CS
+    TFT_SCLK, -1, TFT_MOSI, TFT_CS
   );
 
-  // Initialize display
   tft.begin();
   tft.setRotation(1);
 
-  // Initialize Japanese Unicode rendering
   japaneseText.begin(tft);
-
   japaneseText.setFontMode(1);
   japaneseText.setFontDirection(0);
-
   japaneseText.setFont(
     u8g2_font_unifont_t_japanese2
   );
-
   japaneseText.setForegroundColor(WHITE);
 
-  // Initialize JPEG decoder
   TJpgDec.setCallback(jpegOutput);
   TJpgDec.setSwapBytes(false);
   TJpgDec.setJpgScale(1);
 
-  // Initialize flash storage
-  storageReady = SPIFFS.begin(true);
+  // Existing SPIFFS data is not
+  // formatted automatically on failure.
+  storageReady = SPIFFS.begin(false);
 
   if (!storageReady) {
-
     Serial.println(
-      "SPIFFS unavailable"
+      "SPIFFS unavailable. Check partition scheme."
     );
   }
 
-  // Connect to Wi-Fi
-  showStatus("Connecting to WiFi...");
+  showStatus("Starting WiFi...");
 
   WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
 
-  WiFi.begin(
-    WIFI_SSID,
-    WIFI_PASS
-  );
+  uint32_t started = millis();
 
-  unsigned long started = millis();
-
-  while (
-    WiFi.status() != WL_CONNECTED &&
-    millis() - started < 15000UL
-  ) {
-
+  while (WiFi.status() != WL_CONNECTED &&
+         millis() - started < 15000UL) {
     delay(250);
   }
 
   if (WiFi.status() == WL_CONNECTED) {
 
-    Serial.println("WiFi connected!");
+    Serial.println("WiFi connected");
 
-    showStatus(
-      "Connecting to Spotify..."
-    );
+    showStatus("Synchronizing time...");
+
+    if (!synchronizeTime()) {
+      showStatus("Waiting for NTP...");
+    }
 
   } else {
+    showStatus("WiFi connection pending");
+  }
 
-    showStatus(
-      "WiFi connection pending"
-    );
+  loadRefreshToken();
+
+  if (spotifyRefreshToken.isEmpty()) {
+    authorizationRequired = true;
+    showStatus("Spotify setup required");
   }
 
   nextPollAt = 0;
+  nextTokenAttempt = 0;
 }
 
 // ========================================
-// 16. MAIN LOOP
+// 22. MAIN LOOP
 // ========================================
 
 void loop() {
 
-  unsigned long now = millis();
+  uint32_t now = millis();
 
-  // Reconnect Wi-Fi when necessary.
+  // Wi-Fi reconnection
   if (WiFi.status() != WL_CONNECTED) {
 
-    if (
-      now - lastWiFiAttempt >= WIFI_RETRY_MS
-    ) {
+    if (now - lastWiFiAttempt >=
+        WIFI_RETRY_MS) {
 
       lastWiFiAttempt = now;
       WiFi.reconnect();
@@ -1179,26 +1209,62 @@ void loop() {
     return;
   }
 
-  // Retrieve playback information
-  // approximately every 10 seconds.
-  if (
-    nextPollAt == 0 ||
-    (int32_t)(now - nextPollAt) >= 0
-  ) {
+  if (authorizationRequired) {
+    showStatus("Reauthorize Spotify");
+    delay(100);
+    return;
+  }
 
-    nextPollAt = now + POLL_MS;
+  // Ensure time has been synchronized
+  // before making verified TLS requests.
+  if (time(nullptr) < 1700000000) {
 
+    static uint32_t lastNTPAttempt = 0;
+
+    if (lastNTPAttempt == 0 ||
+        now - lastNTPAttempt >= 30000UL) {
+
+      lastNTPAttempt = now;
+      synchronizeTime();
+    }
+
+    delay(100);
+    return;
+  }
+
+  // Automatic token renewal
+  if (accessTokenNeedsRefresh()) {
+
+    if (nextTokenAttempt == 0 ||
+        (int32_t)(now - nextTokenAttempt) >= 0) {
+
+      nextTokenAttempt =
+        millis() + TOKEN_RETRY_MS;
+
+      if (refreshSpotifyToken()) {
+        nextPollAt = 0;
+      } else if (authorizationRequired) {
+        showStatus("Reauthorize Spotify");
+      } else if (!tokenValid) {
+        showStatus("Retrying Spotify login");
+      }
+    }
+  }
+
+  // Fetch playback if we have a valid token
+  if (tokenValid &&
+      (nextPollAt == 0 ||
+       (int32_t)(millis() - nextPollAt) >= 0)) {
+
+    nextPollAt = millis() + POLL_MS;
     fetchSpotify();
   }
 
-  // Update playback progress every second.
-  if (
-    hasTrack &&
-    millis() - lastProgressDraw >= 1000UL
-  ) {
+  // Local progress updates
+  if (hasTrack &&
+      millis() - lastProgressDraw >= 1000UL) {
 
     lastProgressDraw = millis();
-
     drawProgress();
   }
 

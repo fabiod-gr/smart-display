@@ -153,9 +153,6 @@ def main():
 
     tokens = token_response.json()
     access_token = tokens["access_token"]
-    print("\nACCESS TOKEN (KEEP PRIVATE):")
-    print(access_token)
-
     print("Spotify authorization successful!")
 
     # ------------------------------------
