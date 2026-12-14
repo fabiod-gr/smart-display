@@ -587,14 +587,10 @@ void drawWeatherIcon(int code, int x, int y) {
   }
 }
 
-void drawDashboard() {
-  tft.fillRect(0, 0, 158, 240, BG);
+void drawClock() {
+  tft.fillRect(0, 30, 158, 47, BG);
   tft.setTextWrap(false);
   tft.setTextSize(1);
-  tft.setTextColor(GREEN);
-  tft.setCursor(10, 10);
-  tft.print("CLOCK & WEATHER");
-
   time_t now = time(nullptr);
   struct tm localTime;
   char text[32];
@@ -613,7 +609,12 @@ void drawDashboard() {
     tft.setCursor(10, 42);
     tft.print("Waiting for time sync");
   }
-  tft.drawFastHLine(10, 83, 138, GRAY);
+}
+
+void drawWeatherPanel() {
+  tft.fillRect(0, 90, 158, 150, BG);
+  tft.setTextSize(1);
+  tft.setTextWrap(false);
   tft.setTextColor(DIM);
   tft.setCursor(10, 96);
   tft.print(WEATHER_CITY);
@@ -635,6 +636,17 @@ void drawDashboard() {
     tft.setCursor(10, 120);
     tft.print("Weather unavailable");
   }
+}
+
+void drawDashboard() {
+  tft.fillRect(0, 0, 158, 240, BG);
+  tft.setTextSize(1);
+  tft.setTextColor(GREEN);
+  tft.setCursor(10, 10);
+  tft.print("CLOCK & WEATHER");
+  tft.drawFastHLine(10, 83, 138, GRAY);
+  drawClock();
+  drawWeatherPanel();
 }
 
 bool fetchWeather() {
@@ -765,7 +777,7 @@ void drawSongText() {
 
   drawUnicodeLine(
     artistName, 0,
-    TEXT_X, 194, TEXT_W, true
+    TEXT_X, next < songTitle.length() ? 191 : 176, TEXT_W, true
   );
 }
 
@@ -805,8 +817,7 @@ void drawProgress(bool force = false) {
 
   barWidth = constrain(barWidth, 0, BAR_W);
 
-  if (force || previousBarWidth < 0 ||
-      barWidth < previousBarWidth) {
+  if (force || previousBarWidth < 0) {
 
     tft.fillRect(
       BAR_X, BAR_Y, BAR_W, 7, GRAY
@@ -818,6 +829,9 @@ void drawProgress(bool force = false) {
       );
     }
 
+  } else if (barWidth < previousBarWidth) {
+    tft.fillRect(BAR_X + barWidth, BAR_Y,
+                 previousBarWidth - barWidth, 7, GRAY);
   } else if (barWidth > previousBarWidth) {
 
     tft.fillRect(
@@ -838,7 +852,7 @@ void drawProgress(bool force = false) {
 
     previousElapsedSecond = seconds;
 
-    tft.fillRect(BAR_X, 220, BAR_W, 19, BG);
+    tft.fillRect(BAR_X, 220, 48, 19, BG);
 
     char elapsed[16];
     char total[16];
@@ -863,6 +877,7 @@ void drawProgress(bool force = false) {
     tft.setCursor(BAR_X, 224);
     tft.print(elapsed);
 
+    tft.fillRect(BAR_X + BAR_W - 42, 220, 42, 19, BG);
     tft.setCursor(BAR_X + BAR_W - 36, 224);
     tft.print(total);
   }
@@ -872,6 +887,9 @@ void drawProgress(bool force = false) {
 // 16. JPEG DRAW CALLBACK
 // ========================================
 
+uint16_t decodedArtWidth = 0;
+uint16_t decodedArtHeight = 0;
+
 bool jpegOutput(
   int16_t x,
   int16_t y,
@@ -880,15 +898,26 @@ bool jpegOutput(
   uint16_t* bitmap
 ) {
 
-  if (
-    x < ART_X || y < ART_Y ||
-    x + w > ART_X + ART_SIZE ||
-    y + h > ART_Y + ART_SIZE
-  ) {
-    return false;
-  }
+  if (x < 0 || y < 0 || !decodedArtWidth || !decodedArtHeight) return false;
 
-  tft.drawRGBBitmap(x, y, bitmap, w, h);
+  // Map each decoder block onto the artwork square using nearest-neighbor
+  // sampling, including upscaling when the source image is small.
+  int left = ((uint32_t)x * ART_SIZE + decodedArtWidth - 1) / decodedArtWidth;
+  int right = ((uint32_t)(x + w) * ART_SIZE + decodedArtWidth - 1) / decodedArtWidth;
+  int top = ((uint32_t)y * ART_SIZE + decodedArtHeight - 1) / decodedArtHeight;
+  int bottom = ((uint32_t)(y + h) * ART_SIZE + decodedArtHeight - 1) / decodedArtHeight;
+  right = min(right, ART_SIZE);
+  bottom = min(bottom, ART_SIZE);
+  uint16_t row[ART_SIZE];
+  for (int destY = top; destY < bottom; destY++) {
+    int sourceY = (uint32_t)destY * decodedArtHeight / ART_SIZE - y;
+    for (int destX = left; destX < right; destX++) {
+      int sourceX = (uint32_t)destX * decodedArtWidth / ART_SIZE - x;
+      row[destX - left] = bitmap[sourceY * w + sourceX];
+    }
+    if (right > left)
+      tft.drawRGBBitmap(ART_X + left, ART_Y + destY, row, right - left, 1);
+  }
   return true;
 }
 
@@ -1036,39 +1065,23 @@ void drawArtwork() {
 
   int scale = 1;
 
-  while (
-    scale < 8 &&
-    (
-      (width + scale - 1) / scale > ART_SIZE ||
-      (height + scale - 1) / scale > ART_SIZE
-    )
-  ) {
+  while (scale < 8 &&
+         width / (scale * 2) >= ART_SIZE &&
+         height / (scale * 2) >= ART_SIZE) {
     scale *= 2;
   }
 
-  int displayW =
-    (width + scale - 1) / scale;
-
-  int displayH =
-    (height + scale - 1) / scale;
-
-  if (displayW > ART_SIZE ||
-      displayH > ART_SIZE) {
-
+  decodedArtWidth = (width + scale - 1) / scale;
+  decodedArtHeight = (height + scale - 1) / scale;
+  if (!decodedArtWidth || !decodedArtHeight) {
     artworkReady = false;
     return;
   }
 
-  int drawX =
-    ART_X + (ART_SIZE - displayW) / 2;
-
-  int drawY =
-    ART_Y + (ART_SIZE - displayH) / 2;
-
   TJpgDec.setJpgScale(scale);
 
   result = TJpgDec.drawFsJpg(
-    drawX, drawY, COVER_FILE
+    0, 0, COVER_FILE
   );
 
   Serial.printf(
@@ -1226,6 +1239,7 @@ void fetchSpotify() {
     newProgress, newDuration
   );
 
+  if (durationMs != newDuration) previousElapsedSecond = -1;
   durationMs = newDuration;
   progressSyncMillis = millis();
 
@@ -1251,7 +1265,7 @@ void fetchSpotify() {
     drawArtwork();
   }
 
-  drawProgress(true);
+  drawProgress();
 
   Serial.print("Song: ");
   Serial.println(songTitle);
@@ -1350,7 +1364,7 @@ void loop() {
     time_t minute = clockTime >= 1700000000 ? clockTime / 60 : 0;
     if (minute != lastDisplayedMinute) {
       lastDisplayedMinute = minute;
-      drawDashboard();
+      drawClock();
     }
   }
 
@@ -1390,8 +1404,17 @@ void loop() {
   if (!weatherAttempted || now - lastWeatherAttempt >= weatherInterval) {
     weatherAttempted = true;
     lastWeatherAttempt = now;
+    bool wasAvailable = weatherAvailable;
+    float oldTemperature = weatherTemperature;
+    float oldHumidity = weatherHumidity;
+    float oldWind = weatherWind;
+    int oldCode = weatherCode;
     lastWeatherSucceeded = fetchWeather();
-    drawDashboard();
+    if (lastWeatherSucceeded && (!wasAvailable ||
+        oldTemperature != weatherTemperature || oldHumidity != weatherHumidity ||
+        oldWind != weatherWind || oldCode != weatherCode)) {
+      drawWeatherPanel();
+    }
   }
 
   if (authorizationRequired) {
