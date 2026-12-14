@@ -61,11 +61,14 @@ If the light flickers while the image stays intact, select **Weather only** and 
 
 ### Test the backlight
 
-Upload [BacklightTest](examples/BacklightTest/BacklightTest.ino) with the same board and partition settings as the dashboard. It uses the existing wiring and displays a static gray screen with Wi-Fi and knob sampling disabled.
+Upload [BacklightTest](examples/BacklightTest/BacklightTest.ino) with the same board and partition settings as the dashboard. Keep the ESP32's saved network settings intact. The test starts with Wi-Fi off and never samples the knob. The gray screen stays static between button presses and connection status changes.
 
 1. Watch **100% steady GPIO** for 30 seconds. GPIO 13 stays high with PWM disabled.
 2. Tap **Mode** (GPIO 7) and watch **50% fixed PWM** for 30 seconds. Tap again to compare.
-3. Upload [SpotifyAndWeather](SpotifyAndWeather/SpotifyAndWeather.ino) again to restore the dashboard. Reset alone restarts the test.
+3. Keep brightness fixed. Tap **Next** (GPIO 6) to connect using the ESP32's saved Wi-Fi network. Wait for **Save power** before comparing. If you see **Not connected**, the connection test is inconclusive.
+4. Tap **Next** again for **Awake** (Wi-Fi power saving disabled), then again for **Wi-Fi off**. Compare each state for 30 seconds. Repeat the cycle to check whether the effect follows the radio mode.
+5. While connected, tap **Play/Pause** (GPIO 5) to start or stop one ping per second to the local router. Watch for matching flashes. This test does not contact Spotify.
+6. Upload [SpotifyAndWeather](SpotifyAndWeather/SpotifyAndWeather.ino) again to restore the dashboard. Reset alone restarts the test.
 
 If both settings flicker, check the display power, ground and backlight connections. If only half brightness flickers, check the backlight driver's PWM response.
 
@@ -83,7 +86,7 @@ If the ESP32 4.0.0 linker stops at a space in your Windows username, run [build.
 | --- | --- |
 | [authorize.py](tools/spotify_auth/authorize.py) | Authorizes Spotify, saves a local refresh token and checks playback. |
 | [DisplayTest](examples/DisplayTest/DisplayTest.ino) | Draws a sample player to check the screen and wiring. |
-| [BacklightTest](examples/BacklightTest/BacklightTest.ino) | Compares constant full brightness with fixed 50% PWM using the Mode button. |
+| [BacklightTest](examples/BacklightTest/BacklightTest.ino) | Tests backlight brightness, Wi-Fi power saving and local network activity independently. |
 | [WiFiDisplayTest](examples/WiFiDisplayTest/WiFiDisplayTest.ino) | Shows network status, IP address and signal strength. |
 | [TimeDateWeatherTest](examples/TimeDateWeatherTest/TimeDateWeatherTest.ino) | Tests the clock and Open-Meteo weather without Spotify. |
 | [SpotifyESP32Test](examples/SpotifyESP32Test/SpotifyESP32Test.ino) | Earlier playback test using a temporary access token in its own local `secrets.h`. |
