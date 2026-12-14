@@ -1,0 +1,26 @@
+# Local credentials and environment settings
+.env
+.env.*
+!.env.example
+secrets.h
+credentials.h
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Arduino build output
+build/
+*.elf
+*.hex
+*.bin
+*.uf2
+
+# Editor and operating system files
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
