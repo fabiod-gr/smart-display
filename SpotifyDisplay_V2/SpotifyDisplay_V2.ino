@@ -36,16 +36,16 @@ U8G2_FOR_ADAFRUIT_GFX japaneseText;
 #define GRAY   0x8410
 #define DIM    0xBDF7
 
-const int ART_X = 8;
-const int ART_Y = 43;
-const int ART_SIZE = 160;
+const int ART_X = 184;
+const int ART_Y = 27;
+const int ART_SIZE = 112;
 
-const int TEXT_X = 178;
-const int TEXT_W = 134;
+const int TEXT_X = 170;
+const int TEXT_W = 140;
 
-const int BAR_X = 10;
-const int BAR_Y = 209;
-const int BAR_W = 300;
+const int BAR_X = 170;
+const int BAR_Y = 210;
+const int BAR_W = 140;
 
 // ========================================
 // 3. SPOTIFY CONFIGURATION
@@ -546,30 +546,93 @@ const char* weatherDescription(int code) {
   }
 }
 
+void drawWeatherIcon(int code, int x, int y) {
+  const uint16_t sun = ILI9341_YELLOW;
+  const uint16_t cloud = ILI9341_WHITE;
+  const uint16_t rain = ILI9341_CYAN;
+  bool sunny = code == 0 || code == 1 || code == 2;
+  bool cloudy = code != 0 && code >= 0;
+
+  if (sunny) {
+    tft.drawCircle(x + 13, y + 10, 6, sun);
+    tft.drawFastVLine(x + 13, y, 3, sun);
+    tft.drawFastVLine(x + 13, y + 17, 3, sun);
+    tft.drawFastHLine(x + 3, y + 10, 3, sun);
+    tft.drawFastHLine(x + 21, y + 10, 3, sun);
+    tft.drawLine(x + 6, y + 3, x + 8, y + 5, sun);
+    tft.drawLine(x + 18, y + 15, x + 20, y + 17, sun);
+    tft.drawLine(x + 18, y + 5, x + 20, y + 3, sun);
+    tft.drawLine(x + 6, y + 17, x + 8, y + 15, sun);
+  }
+  if (cloudy) {
+    tft.fillCircle(x + 12, y + 22, 7, cloud);
+    tft.fillCircle(x + 21, y + 19, 9, cloud);
+    tft.fillCircle(x + 30, y + 23, 6, cloud);
+    tft.fillRect(x + 12, y + 22, 19, 7, cloud);
+  }
+  if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) {
+    for (int i = 0; i < 3; i++)
+      tft.drawLine(x + 14 + i * 8, y + 32, x + 11 + i * 8, y + 37, rain);
+  } else if ((code >= 71 && code <= 77) || code == 85 || code == 86) {
+    for (int i = 0; i < 3; i++) {
+      tft.drawFastHLine(x + 11 + i * 8, y + 34, 5, rain);
+      tft.drawFastVLine(x + 13 + i * 8, y + 32, 5, rain);
+    }
+  } else if (code >= 95) {
+    tft.fillTriangle(x + 23, y + 29, x + 16, y + 38, x + 22, y + 38, sun);
+    tft.fillTriangle(x + 22, y + 35, x + 19, y + 43, x + 28, y + 35, sun);
+  } else if (code == 45 || code == 48) {
+    tft.drawFastHLine(x + 10, y + 33, 24, DIM);
+    tft.drawFastHLine(x + 14, y + 37, 24, DIM);
+  }
+}
+
 void drawDashboard() {
-  tft.fillRect(0, 0, 320, 33, BG);
+  tft.fillRect(0, 0, 158, 240, BG);
   tft.setTextWrap(false);
   tft.setTextSize(1);
-  tft.setTextColor(WHITE);
-  tft.setCursor(10, 3);
+  tft.setTextColor(GREEN);
+  tft.setCursor(10, 10);
+  tft.print("CLOCK & WEATHER");
 
   time_t now = time(nullptr);
   struct tm localTime;
-  char dateTime[40];
-  if (now >= 1700000000 && localtime_r(&now, &localTime) &&
-      strftime(dateTime, sizeof(dateTime), "%a %b %d %Y  %I:%M:%S %p", &localTime)) {
-    tft.print(dateTime);
+  char text[32];
+  tft.setTextColor(WHITE);
+  if (now >= 1700000000 && localtime_r(&now, &localTime)) {
+    strftime(text, sizeof(text), "%I:%M %p", &localTime);
+    tft.setTextSize(2);
+    tft.setCursor(10, 37);
+    tft.print(text);
+    strftime(text, sizeof(text), "%a, %b %d, %Y", &localTime);
+    tft.setTextSize(1);
+    tft.setTextColor(DIM);
+    tft.setCursor(10, 62);
+    tft.print(text);
   } else {
+    tft.setCursor(10, 42);
     tft.print("Waiting for time sync");
   }
-
-  tft.setCursor(10, 18);
-  tft.setTextColor(GREEN);
+  tft.drawFastHLine(10, 83, 138, GRAY);
+  tft.setTextColor(DIM);
+  tft.setCursor(10, 96);
+  tft.print(WEATHER_CITY);
   if (weatherAvailable) {
-    tft.printf("%s %.0fF %s H:%.0f%% W:%.0fmph",
-      WEATHER_CITY, weatherTemperature, weatherDescription(weatherCode),
-      weatherHumidity, weatherWind);
+    tft.setTextColor(WHITE);
+    tft.setTextSize(2);
+    tft.setCursor(10, 115);
+    tft.printf("%.0f F", weatherTemperature);
+    tft.setTextSize(1);
+    tft.setCursor(10, 145);
+    tft.print(weatherDescription(weatherCode));
+    tft.setTextColor(DIM);
+    tft.setCursor(10, 176);
+    tft.printf("Humidity  %.0f%%", weatherHumidity);
+    tft.setCursor(10, 193);
+    tft.printf("Wind      %.0f mph", weatherWind);
+    drawWeatherIcon(weatherCode, 99, 108);
   } else {
+    tft.setCursor(10, 120);
     tft.print("Weather unavailable");
   }
 }
@@ -618,9 +681,11 @@ void drawBaseScreen() {
 
   drawDashboard();
 
-  tft.drawFastHLine(
-    10, 34, 300, GRAY
-  );
+  tft.drawFastVLine(159, 8, 224, GRAY);
+  tft.setTextSize(1);
+  tft.setTextColor(GREEN);
+  tft.setCursor(TEXT_X, 10);
+  tft.print("NOW PLAYING");
 
   tft.drawRect(
     ART_X - 1,
@@ -654,16 +719,19 @@ void showStatus(const String& message) {
   tft.fillScreen(BG);
 
   drawDashboard();
-  tft.drawFastHLine(10, 34, 300, GRAY);
+  tft.drawFastVLine(159, 8, 224, GRAY);
   tft.setTextColor(GREEN);
-  tft.setTextSize(2);
-  tft.setCursor(10, 45);
+  tft.setTextSize(1);
+  tft.setCursor(TEXT_X, 10);
   tft.print("SPOTIFY");
 
   tft.setTextColor(WHITE);
   tft.setTextSize(1);
-  tft.setCursor(10, 80);
-  tft.print(message);
+  // Keep long status messages inside the Spotify column.
+  for (size_t start = 0; start < message.length(); start += 23) {
+    tft.setCursor(TEXT_X, 75 + (start / 23) * 12);
+    tft.print(message.substring(start, start + 23));
+  }
 }
 
 // ========================================
@@ -672,14 +740,7 @@ void showStatus(const String& message) {
 
 void drawSongText() {
 
-  tft.fillRect(
-    TEXT_X, 42, TEXT_W, 159, BG
-  );
-
-  tft.setTextSize(1);
-  tft.setTextColor(DIM);
-  tft.setCursor(TEXT_X, 46);
-  tft.print("SONG");
+  tft.fillRect(TEXT_X, 146, TEXT_W, 58, BG);
 
   japaneseText.setFont(
     u8g2_font_unifont_t_japanese2
@@ -689,42 +750,23 @@ void drawSongText() {
 
   size_t next = drawUnicodeLine(
     songTitle, 0,
-    TEXT_X, 76, TEXT_W, false
+    TEXT_X, 158, TEXT_W, false
   );
 
   if (next < songTitle.length()) {
 
     drawUnicodeLine(
       songTitle, next,
-      TEXT_X, 94, TEXT_W, true
+      TEXT_X, 175, TEXT_W, true
     );
   }
-
-  tft.setTextColor(DIM);
-  tft.setCursor(TEXT_X, 109);
-  tft.print("ARTIST");
 
   japaneseText.setForegroundColor(GREEN);
 
   drawUnicodeLine(
     artistName, 0,
-    TEXT_X, 133, TEXT_W, true
+    TEXT_X, 194, TEXT_W, true
   );
-
-  tft.setTextColor(DIM);
-  tft.setCursor(TEXT_X, 145);
-  tft.print("ALBUM");
-
-  japaneseText.setForegroundColor(WHITE);
-
-  drawUnicodeLine(
-    albumName, 0,
-    TEXT_X, 169, TEXT_W, true
-  );
-
-  tft.setTextColor(isPlaying ? GREEN : DIM);
-  tft.setCursor(TEXT_X, 186);
-  tft.print(isPlaying ? "PLAYING" : "PAUSED");
 }
 
 // ========================================
@@ -796,7 +838,7 @@ void drawProgress(bool force = false) {
 
     previousElapsedSecond = seconds;
 
-    tft.fillRect(10, 220, 300, 19, BG);
+    tft.fillRect(BAR_X, 220, BAR_W, 19, BG);
 
     char elapsed[16];
     char total[16];
@@ -818,10 +860,10 @@ void drawProgress(bool force = false) {
     tft.setTextColor(WHITE);
     tft.setTextSize(1);
 
-    tft.setCursor(10, 224);
+    tft.setCursor(BAR_X, 224);
     tft.print(elapsed);
 
-    tft.setCursor(275, 224);
+    tft.setCursor(BAR_X + BAR_W - 36, 224);
     tft.print(total);
   }
 }
@@ -974,8 +1016,8 @@ void drawArtwork() {
 
     tft.setTextColor(DIM);
     tft.setTextSize(1);
-    tft.setCursor(ART_X + 12, ART_Y + 75);
-    tft.print("Artwork unavailable");
+    tft.setCursor(ART_X + 8, ART_Y + ART_SIZE / 2);
+    tft.print("No artwork");
 
     return;
   }
@@ -1303,7 +1345,13 @@ void loop() {
   // Keep the dashboard visible even when Spotify or Wi-Fi is unavailable.
   if (now - lastClockDraw >= 1000UL) {
     lastClockDraw = now;
-    drawDashboard();
+    static time_t lastDisplayedMinute = -1;
+    time_t clockTime = time(nullptr);
+    time_t minute = clockTime >= 1700000000 ? clockTime / 60 : 0;
+    if (minute != lastDisplayedMinute) {
+      lastDisplayedMinute = minute;
+      drawDashboard();
+    }
   }
 
   // Wi-Fi reconnection
