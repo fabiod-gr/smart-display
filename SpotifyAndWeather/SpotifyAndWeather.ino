@@ -60,7 +60,8 @@ const char* SPOTIFY_URL =
   "https://api.spotify.com/v1/me/player/currently-playing";
 
 
-const uint32_t POLL_MS = 5000;
+const uint32_t POLL_MS = 1800;
+const uint32_t IDLE_POLL_MS = 3000;
 const uint32_t WIFI_RETRY_MS = 10000;
 const uint32_t TOKEN_RETRY_MS = 30000;
 const uint32_t ART_RETRY_MS = 60000;
@@ -140,8 +141,22 @@ const uint8_t BUTTON_PINS[] = {4, 5, 6, 7};
 const uint8_t POT_PIN = 1;
 const uint8_t BACKLIGHT_PIN = 13;  // Active-high PWM input on a backlight driver
 const bool BACKLIGHT_ACTIVE_LOW = false;
+// Arduino-ESP32 4.0 accepts 2^resolution for a constant high output.
+const int BACKLIGHT_FULL = 256;
 QueueHandle_t presses;
 uint32_t rateLimitUntil = 0;
+
+int readKnob() {
+  // Drop high and low outliers before averaging each batch of ADC samples.
+  int sum = 0, low = 4095, high = 0;
+  for (int i = 0; i < 8; ++i) {
+    int sample = analogRead(POT_PIN);
+    sum += sample;
+    low = min(low, sample);
+    high = max(high, sample);
+  }
+  return (sum - low - high) / 6;
+}
 
 void sampleControls(void*) {
   uint8_t history[4] = {};
@@ -149,12 +164,14 @@ void sampleControls(void*) {
   analogReadResolution(12);
   analogRead(POT_PIN);  // Register the ADC channel before configuring attenuation.
   analogSetPinAttenuation(POT_PIN, ADC_11db);
-  bool pwm = ledcAttach(BACKLIGHT_PIN, 5000, 8);
+  bool pwm = ledcAttach(BACKLIGHT_PIN, 20000, 8);
   if (!pwm) Serial.println("Backlight PWM setup failed");
-  int filtered = analogRead(POT_PIN);
-  int previousDuty = -10;
-  int reportedDuty = -10;
-  uint32_t lastReport = 0;
+  int filtered = readKnob();
+  int accepted = -4096;
+  int previousDuty = -1;
+  uint32_t lastSample = millis() - 25;
+  uint32_t lastChange = 0;
+  bool report = false;
   for (;;) {
     for (uint8_t i = 0; i < 4; ++i) {
       history[i] = ((history[i] << 1) | (digitalRead(BUTTON_PINS[i]) == LOW)) & 0x1F;
@@ -165,23 +182,31 @@ void sampleControls(void*) {
         if (xQueueSend(presses, &i, 0) != pdTRUE) Serial.println("Button queue full");
       }
     }
-    filtered = (7 * filtered + analogRead(POT_PIN) + 4) / 8;
-    // Keep a visible minimum and give the low end of the knob finer control.
-    int level = constrain(filtered, 40, 4030) - 40;
-    int duty = 8 + (int)(247UL * level * level / (3990UL * 3990UL));
-    if (pwm && abs(duty - previousDuty) >= 2) {
-      if (ledcWrite(BACKLIGHT_PIN, BACKLIGHT_ACTIVE_LOW ? 255 - duty : duty)) {
-        previousDuty = duty;
-      } else {
-        Serial.println("GPIO 13 PWM write failed");
-        pwm = false;
+    uint32_t now = millis();
+    if (pwm && now - lastSample >= 25) {
+      lastSample = now;
+      filtered = (3 * filtered + readKnob() + 2) / 4;
+      // Hold the PWM register steady until the knob has moved about 1.5%.
+      if (abs(filtered - accepted) >= 64) {
+        accepted = filtered;
+        int level = constrain(filtered, 80, 3960) - 80;
+        int duty = 12 + (BACKLIGHT_FULL - 12UL) * level * level / (3880UL * 3880UL);
+        if (duty != previousDuty) {
+          int output = BACKLIGHT_ACTIVE_LOW ? BACKLIGHT_FULL - duty : duty;
+          if (!ledcWrite(BACKLIGHT_PIN, output)) {
+            Serial.println("GPIO 13 PWM write failed");
+            pwm = false;
+          }
+          previousDuty = duty;
+          lastChange = now;
+          report = true;
+        }
       }
     }
-    if (millis() - lastReport >= 300 && abs(duty - reportedDuty) >= 2) {
-      Serial.printf("Knob GPIO 1: %d, GPIO 13 PWM: %d/255\n",
-                    filtered, pwm ? (int)ledcRead(BACKLIGHT_PIN) : -1);
-      reportedDuty = duty;
-      lastReport = millis();
+    if (report && now - lastChange >= 250) {
+      Serial.printf("Knob GPIO 1: %d, GPIO 13 duty: %d/256\n",
+                    accepted, pwm ? (int)ledcRead(BACKLIGHT_PIN) : -1);
+      report = false;
     }
     delay(5);
   }
@@ -685,9 +710,12 @@ void showWeatherOnly() {
   drawDashboard();
 }
 
+WiFiClientSecure playbackClient;
+
 void cycleMode() {
   displayMode = static_cast<DisplayMode>((displayMode + 1) % 3);
   bool music = displayMode == MUSIC_ONLY;
+  if (displayMode == WEATHER_ONLY) playbackClient.stop();
   artX = music ? 6 : 170;
   artY = music ? 33 : 23;
   artSize = music ? MAX_ART_SIZE : 140;
@@ -696,8 +724,10 @@ void cycleMode() {
   hasTrack = false;
   lastStatus = "";
   fullWeather = displayMode == WEATHER_ONLY || (displayMode == COMBINED && !isPlaying);
-  tft.fillScreen(BG);
-  drawDashboard();
+  if (!music) {
+    tft.fillRect(0, 0, fullWeather ? 320 : 160, 240, BG);
+    drawDashboard();
+  }
   if (!fullWeather) showStatus("Checking Spotify...");
   nextPollAt = 0;
 }
@@ -1138,6 +1168,7 @@ void sendPlaybackCommand(uint8_t button) {
   }
   const char* action = toggle ? (playing ? "pause" : "play") :
                        (button == NEXT_TRACK ? "next" : "previous");
+  playbackClient.stop();
   WiFiClientSecure client;
   configureTLS(client);
   HTTPClient http;
@@ -1172,7 +1203,7 @@ void sendPlaybackCommand(uint8_t button) {
         scrollStart = millis();
       }
     }
-    nextPollAt = millis() + 450;
+    nextPollAt = millis() + 300;
   } else if (status == 401) {
     tokenValid = false;
     nextTokenAttempt = 0;
@@ -1184,20 +1215,22 @@ void sendPlaybackCommand(uint8_t button) {
   }
 }
 
-bool readPlayback(JsonDocument& doc) {
+uint32_t playbackSampleAt = 0;
+QueueHandle_t playbackRequests = nullptr;
+QueueHandle_t playbackResults = nullptr;
+
+bool requestPlayback(JsonDocument& doc) {
   if (!tokenValid) return false;
 
-  WiFiClientSecure client;
-  configureTLS(client);
-
-  HTTPClient http;
-
-  if (!http.begin(client, SPOTIFY_URL)) {
+  // Reuse the TLS session between polls instead of reconnecting each time.
+  static HTTPClient http;
+  if (!http.begin(playbackClient, SPOTIFY_URL)) {
     Serial.println("Spotify HTTP setup failed");
     return false;
   }
 
-  http.setTimeout(10000);
+  http.setReuse(true);
+  http.setTimeout(5000);
 
   const char* headers[] = {"Retry-After"};
   http.collectHeaders(headers, 1);
@@ -1207,9 +1240,13 @@ bool readPlayback(JsonDocument& doc) {
     "Bearer " + spotifyAccessToken
   );
 
+  uint32_t started = millis();
   int status = http.GET();
-
-  Serial.printf("Spotify HTTP: %d\n", status);
+  uint32_t received = millis();
+  // Estimate the server sample time. Cap the correction on slow handshakes.
+  playbackSampleAt = received - min((received - started) / 2, uint32_t(250));
+  if (status < 0) playbackClient.stop();
+  if (status != 200 && status != 204) Serial.printf("Spotify HTTP: %d\n", status);
 
   if (status == 204) {
     http.end();
@@ -1254,14 +1291,59 @@ bool readPlayback(JsonDocument& doc) {
   return true;
 }
 
+void animatePlayback() {
+  updateLabels();
+  if (hasTrack && millis() - lastProgressDraw >= 100) {
+    lastProgressDraw = millis();
+    drawProgress();
+  }
+}
+
+void playbackWorker(void*) {
+  JsonDocument* target;
+  for (;;) {
+    if (xQueueReceive(playbackRequests, &target, portMAX_DELAY) == pdTRUE) {
+      bool ok = requestPlayback(*target);
+      xQueueSend(playbackResults, &ok, portMAX_DELAY);
+    }
+  }
+}
+
+bool readPlayback(JsonDocument& doc) {
+  if (!playbackRequests) return requestPlayback(doc);
+  // The worker owns doc until it replies. Only animate existing display data
+  // while waiting, so no other command can touch the same client or token.
+  JsonDocument* target = &doc;
+  xQueueSend(playbackRequests, &target, portMAX_DELAY);
+  bool ok;
+  while (xQueueReceive(playbackResults, &ok, pdMS_TO_TICKS(20)) != pdTRUE) {
+    animatePlayback();
+  }
+  return ok;
+}
+
 void fetchSpotify() {
+  static bool checkingIdle = false;
   JsonDocument doc;
-  if (!readPlayback(doc)) return;
+  if (!readPlayback(doc)) {
+    if (tokenValid) nextPollAt = millis() + IDLE_POLL_MS;
+    return;
+  }
   JsonVariant track = doc["item"];
 
   bool newPlaying = doc["is_playing"] | false;
+  bool missing = track.isNull() || !track["name"].is<const char*>();
+  // Spotify can briefly return 204 between tracks. Confirm before blanking
+  // the player, but keep explicit button pauses immediate.
+  if (hasTrack && isPlaying && (missing || !newPlaying) && !checkingIdle) {
+    checkingIdle = true;
+    nextPollAt = millis() + 500;
+    return;
+  }
+  checkingIdle = false;
+  nextPollAt = millis() + (newPlaying ? POLL_MS : IDLE_POLL_MS);
   if (displayMode == WEATHER_ONLY || (!newPlaying && displayMode == COMBINED) ||
-      track.isNull() || !track["name"].is<const char*>()) {
+      missing) {
     isPlaying = newPlaying;
     if (displayMode == MUSIC_ONLY) showStatus("No active playback");
     else showWeatherOnly();
@@ -1322,7 +1404,11 @@ void fetchSpotify() {
 
   if (durationMs != newDuration) previousElapsedSecond = -1;
   durationMs = newDuration;
-  progressSyncMillis = millis();
+  progressSyncMillis = playbackSampleAt;
+  if (newPlaying && durationMs > progressAtSync) {
+    uint32_t remaining = durationMs - progressAtSync;
+    if (remaining < POLL_MS) nextPollAt = millis() + remaining + 150;
+  }
 
   if (!hasTrack) {
     drawBaseScreen();
@@ -1334,6 +1420,7 @@ void fetchSpotify() {
   if (redrawText) {
     drawSongText();
   }
+  drawProgress();
 
   bool retryArt =
     !artworkReady &&
@@ -1346,6 +1433,7 @@ void fetchSpotify() {
 
     // Release the playback response before opening the artwork connection.
     doc.clear();
+    playbackClient.stop();
     artworkReady = downloadArtwork(newArt);
     if (!artworkReady && !smallArt.isEmpty() && smallArt != newArt) {
       Serial.println("Trying smaller album image");
@@ -1356,11 +1444,7 @@ void fetchSpotify() {
 
   drawProgress();
 
-  Serial.print("Song: ");
-  Serial.println(songTitle);
-
-  Serial.print("Artist: ");
-  Serial.println(artistName);
+  if (redrawText) Serial.printf("Song: %s - %s\n", songTitle.c_str(), artistName.c_str());
 }
 
 // ========================================
@@ -1370,6 +1454,16 @@ void fetchSpotify() {
 void setup() {
 
   Serial.begin(115200);
+  configureTLS(playbackClient);
+  playbackRequests = xQueueCreate(1, sizeof(JsonDocument*));
+  playbackResults = xQueueCreate(1, sizeof(bool));
+  if (!playbackRequests || !playbackResults ||
+      xTaskCreate(playbackWorker, "playback", 12288, nullptr, 1, nullptr) != pdPASS) {
+    if (playbackRequests) vQueueDelete(playbackRequests);
+    if (playbackResults) vQueueDelete(playbackResults);
+    playbackRequests = nullptr;
+    Serial.println("Using synchronous playback polling");
+  }
   SPI.begin(
     TFT_SCLK, -1, TFT_MOSI, TFT_CS
   );
@@ -1500,6 +1594,7 @@ void loop() {
     float oldHumidity = weatherHumidity;
     float oldWind = weatherWind;
     int oldCode = weatherCode;
+    playbackClient.stop();
     lastWeatherSucceeded = fetchWeather();
     if (displayMode != MUSIC_ONLY && lastWeatherSucceeded && (!wasAvailable ||
         oldTemperature != weatherTemperature || oldHumidity != weatherHumidity ||
@@ -1527,6 +1622,7 @@ void loop() {
       nextTokenAttempt =
         millis() + TOKEN_RETRY_MS;
 
+      playbackClient.stop();
       if (refreshSpotifyToken()) {
         nextPollAt = 0;
       } else if (authorizationRequired) {
@@ -1542,24 +1638,15 @@ void loop() {
     sendPlaybackCommand(button);
   }
 
-  // Keep play/pause state current even in weather mode.
-  if (tokenValid && !rateLimitUntil &&
+  // Play/pause checks its own state, so weather-only needs no periodic GET.
+  if (displayMode != WEATHER_ONLY && tokenValid && !rateLimitUntil &&
       (nextPollAt == 0 ||
        (int32_t)(millis() - nextPollAt) >= 0)) {
 
-    nextPollAt = millis() + POLL_MS;
     fetchSpotify();
   }
 
-  updateLabels();
-
-  // Local progress updates
-  if (hasTrack &&
-      millis() - lastProgressDraw >= 1000UL) {
-
-    lastProgressDraw = millis();
-    drawProgress();
-  }
+  animatePlayback();
 
   delay(10);
 }

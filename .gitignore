@@ -1,3 +1,6 @@
+# Local project documentation
+/docs/
+
 # Local credentials and environment settings
 .env
 .env.*

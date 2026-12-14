@@ -2,7 +2,7 @@
 
 Open [SpotifyAndWeather.ino](SpotifyAndWeather/SpotifyAndWeather.ino) in Arduino IDE. This is the main sketch for an ESP32-S3 and a 320×240 ILI9341 display in landscape orientation.
 
-While music plays, the left half shows the clock and current weather. The right half shows album art, the song, artist and playback progress. Long labels scroll independently. Pausing or stopping playback expands the weather view until Spotify reports active playback again. The sketch checks Spotify every five seconds and refreshes weather every 15 minutes.
+While music plays, the left half shows the clock and current weather. The right half shows album art, the song, artist and playback progress. Long labels scroll independently. Pausing or stopping playback expands the weather view until Spotify reports active playback again. The sketch checks Spotify about every two seconds during playback, every three seconds while idle, and shortly after button commands. Weather refreshes every 15 minutes.
 
 ## Set up the display
 
@@ -35,7 +35,7 @@ The display starts in combined mode. GPIO 7 cycles through these views in order.
 
 1. **Spotify and weather** shows both panels while music plays and expands the weather when playback pauses or stops.
 2. **Spotify only** shows a larger cover, larger scrolling song and artist labels and a full-width progress bar. The upper-right corner shows playback status, local time and date. A paused track stays visible if Spotify still reports it.
-3. **Weather only** keeps the clock and forecast panel full screen. The music buttons still work.
+3. **Weather only** keeps the clock and weather full screen and suspends periodic Spotify playback checks. The music buttons still work.
 
 ### Enable playback controls
 
@@ -51,11 +51,13 @@ Pressing GPIO 5 should print `Play/Pause pressed on GPIO 5`. If it doesn't, chec
 
 Use a 10 kΩ linear potentiometer. Connect one outer terminal to **3V3**, the center wiper to **GPIO 1** and the other outer terminal to **GND**. Swap the outer terminals if you want to reverse the direction.
 
-**GPIO 13** outputs a 5 kHz active-high PWM signal. Connect it to a 3.3 V compatible backlight control input on the display or an external backlight driver with a shared ground. Check the module's pinout first. A raw LED supply pin needs a suitable driver and current limiting. Do not power the backlight directly from a GPIO or connect the GPIO to a pin tied to the supply. A backlight wired permanently to power stays at full brightness.
+**GPIO 13** outputs a 20 kHz active-high PWM signal. Connect it to a 3.3 V compatible backlight control input on the display or an external backlight driver with a shared ground. Check the module's pinout first. A raw LED supply pin needs a suitable driver and current limiting. Do not power the backlight directly from a GPIO or connect the GPIO to a pin tied to the supply. A backlight wired permanently to power stays at full brightness.
 
 The knob keeps a small minimum brightness so the screen remains visible. Change `BACKLIGHT_PIN` in the sketch if your driver uses a different pin.
 
-Turn the knob while watching Serial Monitor. The GPIO 1 value should move between roughly 0 and 4095. The GPIO 13 value is the configured PWM duty, not a measurement of the backlight. A value of -1 indicates PWM setup or output failed. If both values change but brightness stays fixed, check the driver's input and shared ground. Set `BACKLIGHT_ACTIVE_LOW` to `true` only if your driver expects an inverted signal.
+Serial Monitor reports the filtered GPIO 1 reading and GPIO 13 duty after a brightness change settles. The sketch ignores small movements to prevent noise from changing brightness. Set `BACKLIGHT_ACTIVE_LOW` to `true` only if your driver expects an inverted signal.
+
+If the light flickers while the image stays intact, select **Weather only** and turn the knob to maximum. With the default settings and ESP32 core 4.0, look for `256/256` at 115200 baud. This holds the output continuously high. If it still flickers at a steady maximum, check the display supply, common ground, LED jumper and driver connections with power disconnected. If the reported duty changes with the knob stationary, check the potentiometer wiper and its ground connection.
 
 ### Missing album art
 
