@@ -4,7 +4,7 @@
 #include <ArduinoJson.h>
 #include <Preferences.h>
 #include <SPI.h>
-#include <SPIFFS.h>
+#include <StreamString.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ILI9341.h>
 #include <TJpg_Decoder.h>
@@ -57,7 +57,6 @@ const char* TOKEN_URL =
 const char* SPOTIFY_URL =
   "https://api.spotify.com/v1/me/player/currently-playing";
 
-const char* COVER_FILE = "/cover.jpg";
 
 const uint32_t POLL_MS = 5000;
 const uint32_t WIFI_RETRY_MS = 10000;
@@ -100,7 +99,6 @@ uint32_t nextTokenAttempt = 0;
 
 bool tokenValid = false;
 bool authorizationRequired = false;
-bool storageReady = false;
 bool nvsReady = false;
 
 // ========================================
@@ -837,13 +835,14 @@ bool jpegOutput(
 // 17. SELECT ARTWORK URL
 // ========================================
 
-String chooseArtwork(JsonArray images) {
+String chooseArtwork(JsonArray images, String& smallest) {
 
   String selected;
   String fallback;
 
   int smallestSuitable = INT_MAX;
   int largestFallback = -1;
+  int smallestWidth = INT_MAX;
 
   for (JsonObject image : images) {
 
@@ -851,6 +850,11 @@ String chooseArtwork(JsonArray images) {
     String url = image["url"] | "";
 
     if (url.isEmpty()) continue;
+
+    if (width > 0 && width < smallestWidth) {
+      smallest = url;
+      smallestWidth = width;
+    }
 
     if (width >= ART_SIZE &&
         width < smallestSuitable) {
@@ -874,9 +878,21 @@ String chooseArtwork(JsonArray images) {
 // 18. DOWNLOAD ARTWORK
 // ========================================
 
-bool downloadArtwork(const String& url) {
+// Bound the download even when the server uses chunked transfer.
+class CoverBuffer : public StreamString {
+public:
+  size_t write(const uint8_t* data, size_t count) override {
+    if (count > MAX_JPEG_BYTES - length()) return 0;
+    return StreamString::write(data, count);
+  }
+  size_t write(uint8_t byte) override {
+    return write(&byte, 1);
+  }
+};
 
-  if (!storageReady || url.isEmpty()) {
+bool downloadArtwork(const String& url) {
+  if (url.isEmpty()) {
+    Serial.println("Spotify supplied no album image URL");
     return false;
   }
 
@@ -886,9 +902,11 @@ bool downloadArtwork(const String& url) {
   HTTPClient http;
 
   if (!http.begin(client, url)) {
+    Serial.println("Artwork HTTPS setup failed");
     return false;
   }
 
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.setTimeout(15000);
 
   int status = http.GET();
@@ -904,32 +922,20 @@ bool downloadArtwork(const String& url) {
 
   int contentLength = http.getSize();
 
-  // Only accept a response whose size
-  // is known and below our limit.
-
-  if (contentLength <= 0 ||
-      contentLength > (int)MAX_JPEG_BYTES) {
-
-    Serial.println("Unsupported artwork size");
+  CoverBuffer cover;
+  if (contentLength == 0 || contentLength > (int)MAX_JPEG_BYTES ||
+      (contentLength > 0 && !cover.reserve(contentLength + 1))) {
+    Serial.printf("Cannot buffer artwork (%d bytes)\n", contentLength);
     http.end();
     return false;
   }
 
-  File file = SPIFFS.open(COVER_FILE, "w");
-
-  if (!file) {
-    http.end();
-    return false;
-  }
-
-  int bytes = http.writeToStream(&file);
-
-  file.close();
+  int bytes = http.writeToStream(&cover);
   http.end();
 
-  if (bytes != contentLength) {
-    SPIFFS.remove(COVER_FILE);
-    Serial.println("Artwork incomplete");
+  if (bytes <= 0 || (size_t)bytes != cover.length() ||
+      (contentLength > 0 && bytes != contentLength)) {
+    Serial.printf("Artwork transfer failed (%d of %d bytes)\n", bytes, contentLength);
     return false;
   }
 
@@ -938,22 +944,21 @@ bool downloadArtwork(const String& url) {
     bytes
   );
 
-  return true;
+  return renderCover(reinterpret_cast<const uint8_t*>(cover.c_str()), bytes);
 }
 
 // ========================================
 // 19. RENDER ARTWORK
 // ========================================
 
-bool renderCover() {
+bool renderCover(const uint8_t* jpeg, uint32_t length) {
   uint16_t width = 0;
   uint16_t height = 0;
 
-  JRESULT result = TJpgDec.getFsJpgSize(
-    &width, &height, COVER_FILE
-  );
+  JRESULT result = TJpgDec.getJpgSize(&width, &height, jpeg, length);
 
   if (result != JDR_OK) {
+    Serial.printf("Artwork JPEG header error: %d\n", result);
     return false;
   }
 
@@ -973,9 +978,7 @@ bool renderCover() {
 
   TJpgDec.setJpgScale(scale);
 
-  result = TJpgDec.drawFsJpg(
-    0, 0, COVER_FILE
-  );
+  result = TJpgDec.drawJpg(0, 0, jpeg, length);
 
   Serial.printf(
     "JPEG render result: %d\n",
@@ -985,9 +988,7 @@ bool renderCover() {
   return result == JDR_OK;
 }
 
-void drawArtwork() {
-  if (artworkReady && renderCover()) return;
-  artworkReady = false;
+void showMissingArtwork() {
   tft.fillRect(ART_X, ART_Y, ART_SIZE, ART_SIZE, BG);
   tft.setTextColor(DIM);
   tft.setTextSize(1);
@@ -1103,8 +1104,9 @@ void fetchSpotify() {
     newArtist += artist["name"].as<String>();
   }
 
+  String smallArt;
   String newArt = chooseArtwork(
-    track["album"]["images"].as<JsonArray>()
+    track["album"]["images"].as<JsonArray>(), smallArt
   );
 
   bool newPlaying =
@@ -1162,8 +1164,16 @@ void fetchSpotify() {
     lastArtAttempt = millis();
     renderedArtURL = newArt;
 
+    // Release the playback response before opening the artwork connection.
+    doc.clear();
+    response = String();
+    client.stop();
     artworkReady = downloadArtwork(newArt);
-    drawArtwork();
+    if (!artworkReady && !smallArt.isEmpty() && smallArt != newArt) {
+      Serial.println("Trying smaller album image");
+      artworkReady = downloadArtwork(smallArt);
+    }
+    if (!artworkReady) showMissingArtwork();
   }
 
   drawProgress();
@@ -1203,16 +1213,6 @@ void setup() {
   TJpgDec.setCallback(jpegOutput);
   TJpgDec.setSwapBytes(false);
   TJpgDec.setJpgScale(1);
-
-  // Existing SPIFFS data is not
-  // formatted automatically on failure.
-  storageReady = SPIFFS.begin(false);
-
-  if (!storageReady) {
-    Serial.println(
-      "SPIFFS unavailable. Check partition scheme."
-    );
-  }
 
   showStatus("Starting WiFi...");
 

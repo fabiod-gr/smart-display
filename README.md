@@ -7,7 +7,7 @@ While music plays, the left half shows the clock and current weather. The right 
 ## Set up the display
 
 1. Install the ESP32 board package and select your ESP32-S3 board. The sketch uses the built-in certificate bundle in ESP32 Arduino core 4.0.0. Install ArduinoJson 7, Adafruit GFX, Adafruit ILI9341, TJpg_Decoder and U8g2_for_Adafruit_GFX with their dependencies.
-2. Connect the display using the pins below. Choose a partition scheme with room for the firmware (about 1.37 MB) and SPIFFS for the cached cover. On a 4 MB ESP32-S3, **Tools → Partition Scheme → No OTA (2MB APP/2MB SPIFFS)** works with USB uploads. Keep your existing scheme if it fits. Changing the partition layout can invalidate existing files. The sketch expects formatted SPIFFS and does not erase it on mount failure.
+2. Connect the display using the pins below. On a 4 MB ESP32-S3, **Tools → Partition Scheme → No OTA (2MB APP/2MB SPIFFS)** works with USB uploads. Keep your existing scheme if the firmware fits. Album covers are decoded in RAM and require no filesystem setup.
 3. Register `http://127.0.0.1:8888/callback` as a redirect URI for your Spotify app. From the repository root, run `python -m pip install requests` and then `python tools/spotify_auth/authorize.py`. Enter the app's client ID and approve access in your browser.
 4. If you don't already have `SpotifyAndWeather/secrets.h`, copy [secrets.example.h](SpotifyAndWeather/secrets.example.h) to that name. Fill in Wi-Fi details and copy `client_id` and `refresh_token` from `tools/spotify_auth/tokens.json` into `SPOTIFY_CLIENT_ID` and `INITIAL_REFRESH_TOKEN`. Both local files are ignored by Git.
 5. Change the Atlanta coordinates, city and Eastern time zone near the top of the sketch if needed. Upload it and open Serial Monitor at 115200 baud for connection diagnostics.
@@ -19,6 +19,10 @@ While music plays, the left half shows the clock and current weather. The right 
 | RST | 8 |
 | MOSI | 11 |
 | SCLK | 12 |
+
+### Missing album art
+
+The display tries the preferred cover and then a smaller version if available. If both fail, check Serial Monitor at 115200 baud for the artwork HTTP status, transfer errors or JPEG decoder result. A JPEG render result of 0 means success.
 
 ### Windows build check
 
