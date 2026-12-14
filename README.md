@@ -61,6 +61,8 @@ If the light flickers while the image stays intact, select **Weather only** and 
 
 ### Test the backlight
 
+The dashboard uses **Awake** mode (`WiFi.setSleep(false)`). In testing, the backlight flickered with Wi-Fi power saving enabled and stayed steady in Awake mode. Keeping the radio awake can increase power use.
+
 Upload [BacklightTest](examples/BacklightTest/BacklightTest.ino) with the same board and partition settings as the dashboard. Keep the ESP32's saved network settings intact. The test starts with Wi-Fi off and never samples the knob. The gray screen stays static between button presses and connection status changes.
 
 1. Watch **100% steady GPIO** for 30 seconds. GPIO 13 stays high with PWM disabled.

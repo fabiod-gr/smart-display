@@ -1496,6 +1496,10 @@ void setup() {
 
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
+  // Match BacklightTest's Awake mode. Modem sleep made the backlight flicker.
+  if (!WiFi.setSleep(false)) {
+    Serial.println("Could not disable Wi-Fi power saving");
+  }
 
   uint32_t started = millis();
 
