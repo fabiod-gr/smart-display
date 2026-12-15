@@ -82,7 +82,6 @@ float weatherWind = 0;
 int weatherCode = -1;
 bool weatherAvailable = false;
 uint32_t lastWeatherAttempt = 0;
-uint32_t lastClockDraw = 0;
 bool weatherAttempted = false;
 bool lastWeatherSucceeded = false;
 
@@ -613,6 +612,13 @@ void drawWeatherIcon(int code, int x, int y) {
 
 bool fullWeather = false;
 
+void drawSeconds(int seconds) {
+  tft.setTextColor(WHITE, BG);
+  tft.setTextSize(4);
+  tft.setCursor(226, 27);
+  tft.printf(":%02d", seconds);
+}
+
 void drawClock() {
   time_t now = time(nullptr);
   struct tm localTime;
@@ -644,8 +650,9 @@ void drawClock() {
   tft.setTextSize(fullWeather ? 7 : 4);
   tft.setCursor(x, 27);
   tft.print(text);
-  tft.setTextSize(fullWeather ? 4 : 2);
-  tft.setCursor(fullWeather ? 238 : 131, fullWeather ? 49 : 41);
+  if (fullWeather) drawSeconds(localTime.tm_sec);
+  tft.setTextSize(fullWeather ? 3 : 2);
+  tft.setCursor(fullWeather ? 254 : 131, fullWeather ? 61 : 41);
   tft.print(localTime.tm_hour < 12 ? "AM" : "PM");
 
   strftime(text, sizeof(text), fullWeather ? "%a, %b %d, %Y" : "%a, %b %d", &localTime);
@@ -1546,15 +1553,15 @@ void loop() {
   }
 
   // Keep the dashboard visible even when Spotify or Wi-Fi is unavailable.
-  if (now - lastClockDraw >= 1000UL) {
-    lastClockDraw = now;
-    static time_t lastDisplayedMinute = -1;
-    time_t clockTime = time(nullptr);
-    time_t minute = clockTime >= 1700000000 ? clockTime / 60 : 0;
-    if (minute != lastDisplayedMinute) {
-      lastDisplayedMinute = minute;
+  static time_t lastClockTime = 0;
+  time_t clockTime = time(nullptr);
+  if (clockTime >= 1700000000 && clockTime != lastClockTime) {
+    if (clockTime / 60 != lastClockTime / 60) {
       drawClock();
+    } else if (fullWeather) {
+      drawSeconds(clockTime % 60);
     }
+    lastClockTime = clockTime;
   }
 
   // Wi-Fi reconnection
