@@ -68,7 +68,9 @@ const uint32_t ART_RETRY_MS = 60000;
 
 const size_t MAX_JPEG_BYTES = 160000;
 
-// Weather location and local time zone (currently Atlanta, US Eastern).
+// Estimate the location from the public IP. These defaults also work offline
+// for the time zone and when the lookup service is unavailable.
+const bool AUTO_LOCATION = true;
 const float WEATHER_LATITUDE = 33.7490;
 const float WEATHER_LONGITUDE = -84.3880;
 const char* WEATHER_CITY = "Atlanta";
@@ -76,6 +78,18 @@ const char* LOCAL_TIME_ZONE = "EST5EDT,M3.2.0/2,M11.1.0/2";
 const uint32_t WEATHER_INTERVAL_MS = 900000;
 const uint32_t WEATHER_RETRY_MS = 60000;
 
+float latitude = WEATHER_LATITUDE, longitude = WEATHER_LONGITUDE;
+String city = WEATHER_CITY;
+String zoneId;  // Empty until we have an IP-based IANA time zone.
+int32_t utcOffset = 0;
+uint32_t nextLocationAttempt = 0;
+
+struct ForecastDay {
+  char weekday[4];
+  int code, high, low;
+};
+ForecastDay forecast[3];
+int weatherDay = -1;
 float weatherTemperature = 0;
 float weatherHumidity = 0;
 float weatherWind = 0;
@@ -501,7 +515,31 @@ bool refreshSpotifyToken() {
 // ========================================
 
 // Clip every glyph to its own strip, including descenders and scrolling text.
-GFXcanvas16 labelStrip(TEXT_W, 18);
+GFXcanvas16 labelStrip(TEXT_W, 27);
+
+// Compose every changing text field off-screen. Transfer the entire rectangle,
+// including blank cells, in one SPI window so shorter text can't leave pixels.
+void drawField(int x, int y, int cells, int scale, uint16_t color, const char* text) {
+  uint16_t* pixels = labelStrip.getBuffer();
+  if (!pixels) return;
+  labelStrip.fillScreen(BG);
+  labelStrip.setTextWrap(false);
+  labelStrip.setTextSize(1);
+  labelStrip.setTextColor(color);
+  labelStrip.setCursor(0, 0);
+  labelStrip.print(text);
+  uint16_t row[320];
+  int width = cells * 6 * scale;
+  if (width > 320 - x || cells * 6 > TEXT_W || y + 8 * scale > 240) return;
+  tft.startWrite();
+  tft.setAddrWindow(x, y, width, 8 * scale);
+  for (int line = 0; line < 8; ++line) {
+    for (int i = 0; i < width; ++i) row[i] = pixels[line * TEXT_W + i / scale];
+    for (int repeat = 0; repeat < scale; ++repeat) tft.writePixels(row, width);
+  }
+  tft.endWrite();
+}
+
 int titleOverflow = 0;
 int artistOverflow = 0;
 uint32_t scrollStart = 0;
@@ -530,13 +568,15 @@ void drawLabel(const String& text, int y, uint16_t color, int overflow,
     tft.drawRGBBitmap(TEXT_X, y, labelStrip.getBuffer(), TEXT_W, 18);
     return;
   }
-  // Scale the same UTF-8 glyphs without allocating a second full canvas.
-  uint16_t row[TEXT_W];
-  for (int dy = 0; dy < 27; ++dy) {
-    const uint16_t* src = labelStrip.getBuffer() + (dy * 2 / 3) * TEXT_W;
-    for (int dx = 0; dx < TEXT_W; ++dx) row[dx] = src[dx * MUSIC_LABEL_W / TEXT_W];
-    tft.drawRGBBitmap(TEXT_X, y + dy, row, TEXT_W, 1);
+  // Expand backwards in place so we never overwrite an unread source pixel.
+  uint16_t* pixels = labelStrip.getBuffer();
+  for (int dy = 26; dy >= 0; --dy) {
+    for (int dx = TEXT_W - 1; dx >= 0; --dx) {
+      pixels[dy * TEXT_W + dx] =
+        pixels[(dy * 2 / 3) * TEXT_W + dx * MUSIC_LABEL_W / TEXT_W];
+    }
   }
+  tft.drawRGBBitmap(TEXT_X, y, pixels, TEXT_W, 27);
 }
 
 void updateLabels() {
@@ -569,7 +609,7 @@ const char* weatherDescription(int code) {
   }
 }
 
-void drawWeatherIcon(int code, int x, int y) {
+void drawWeatherIcon(Adafruit_GFX& target, int code, int x, int y) {
   const uint16_t sun = ILI9341_YELLOW;
   const uint16_t cloud = ILI9341_WHITE;
   const uint16_t rain = ILI9341_CYAN;
@@ -577,152 +617,176 @@ void drawWeatherIcon(int code, int x, int y) {
   bool cloudy = code != 0 && code >= 0;
 
   if (sunny) {
-    tft.drawCircle(x + 13, y + 10, 6, sun);
-    tft.drawFastVLine(x + 13, y, 3, sun);
-    tft.drawFastVLine(x + 13, y + 17, 3, sun);
-    tft.drawFastHLine(x + 3, y + 10, 3, sun);
-    tft.drawFastHLine(x + 21, y + 10, 3, sun);
-    tft.drawLine(x + 6, y + 3, x + 8, y + 5, sun);
-    tft.drawLine(x + 18, y + 15, x + 20, y + 17, sun);
-    tft.drawLine(x + 18, y + 5, x + 20, y + 3, sun);
-    tft.drawLine(x + 6, y + 17, x + 8, y + 15, sun);
+    target.drawCircle(x + 13, y + 10, 6, sun);
+    target.drawFastVLine(x + 13, y, 3, sun);
+    target.drawFastVLine(x + 13, y + 17, 3, sun);
+    target.drawFastHLine(x + 3, y + 10, 3, sun);
+    target.drawFastHLine(x + 21, y + 10, 3, sun);
+    target.drawLine(x + 6, y + 3, x + 8, y + 5, sun);
+    target.drawLine(x + 18, y + 15, x + 20, y + 17, sun);
+    target.drawLine(x + 18, y + 5, x + 20, y + 3, sun);
+    target.drawLine(x + 6, y + 17, x + 8, y + 15, sun);
   }
   if (cloudy) {
-    tft.fillCircle(x + 12, y + 22, 7, cloud);
-    tft.fillCircle(x + 21, y + 19, 9, cloud);
-    tft.fillCircle(x + 30, y + 23, 6, cloud);
-    tft.fillRect(x + 12, y + 22, 19, 7, cloud);
+    target.fillCircle(x + 12, y + 22, 7, cloud);
+    target.fillCircle(x + 21, y + 19, 9, cloud);
+    target.fillCircle(x + 30, y + 23, 6, cloud);
+    target.fillRect(x + 12, y + 22, 19, 7, cloud);
   }
   if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) {
     for (int i = 0; i < 3; i++)
-      tft.drawLine(x + 14 + i * 8, y + 32, x + 11 + i * 8, y + 37, rain);
+      target.drawLine(x + 14 + i * 8, y + 32, x + 11 + i * 8, y + 37, rain);
   } else if ((code >= 71 && code <= 77) || code == 85 || code == 86) {
     for (int i = 0; i < 3; i++) {
-      tft.drawFastHLine(x + 11 + i * 8, y + 34, 5, rain);
-      tft.drawFastVLine(x + 13 + i * 8, y + 32, 5, rain);
+      target.drawFastHLine(x + 11 + i * 8, y + 34, 5, rain);
+      target.drawFastVLine(x + 13 + i * 8, y + 32, 5, rain);
     }
   } else if (code >= 95) {
-    tft.fillTriangle(x + 23, y + 29, x + 16, y + 38, x + 22, y + 38, sun);
-    tft.fillTriangle(x + 22, y + 35, x + 19, y + 43, x + 28, y + 35, sun);
+    target.fillTriangle(x + 23, y + 29, x + 16, y + 38, x + 22, y + 38, sun);
+    target.fillTriangle(x + 22, y + 35, x + 19, y + 43, x + 28, y + 35, sun);
   } else if (code == 45 || code == 48) {
-    tft.drawFastHLine(x + 10, y + 33, 24, DIM);
-    tft.drawFastHLine(x + 14, y + 37, 24, DIM);
+    target.drawFastHLine(x + 10, y + 33, 24, DIM);
+    target.drawFastHLine(x + 14, y + 37, 24, DIM);
   }
 }
-
-bool fullWeather = false;
+bool displayTime(time_t now, struct tm& result) {
+  if (now < 1700000000) return false;
+  if (zoneId.isEmpty()) return localtime_r(&now, &result) != nullptr;
+  // Keep the system clock in UTC for TLS. Only shift the displayed time.
+  now += utcOffset;
+  return gmtime_r(&now, &result) != nullptr;
+}
 
 void drawSeconds(int seconds) {
-  tft.setTextColor(WHITE, BG);
-  tft.setTextSize(4);
-  tft.setCursor(226, 27);
-  tft.printf(":%02d", seconds);
+  char text[8];
+  snprintf(text, sizeof(text), ":%02d", seconds);
+  drawField(226, 27, 3, 4, WHITE, text);
 }
 
 void drawClock() {
-  time_t now = time(nullptr);
   struct tm localTime;
+  bool synced = displayTime(time(nullptr), localTime);
   char text[32];
   if (displayMode == MUSIC_ONLY) {
-    bool synced = now >= 1700000000 && localtime_r(&now, &localTime);
-    tft.setTextSize(2);
-    tft.setTextColor(WHITE, BG);
-    tft.setCursor(214, 32);
     if (synced) strftime(text, sizeof(text), "%I:%M %p", &localTime);
-    tft.print(synced ? text : "--:--   ");
-    tft.setTextSize(1);
-    tft.setTextColor(DIM, BG);
-    tft.setCursor(214, 56);
+    drawField(214, 32, 8, 2, WHITE, synced ? text : "--:--");
     if (synced) strftime(text, sizeof(text), "%a, %b %d %Y", &localTime);
-    tft.printf("%16s", synced ? text : "Syncing time");
+    drawField(214, 56, 16, 1, DIM, synced ? text : "Syncing time");
     return;
   }
-  int x = fullWeather ? 16 : 8;
-  if (now < 1700000000 || !localtime_r(&now, &localTime)) {
-    tft.setTextSize(1);
-    tft.setTextColor(DIM, BG);
-    tft.setCursor(x, 38);
-    tft.print("Waiting for time sync");
-    return;
+  bool full = displayMode == WEATHER_ONLY;
+  if (synced) strftime(text, sizeof(text), "%I:%M", &localTime);
+  drawField(full ? 16 : 8, 27, 5, full ? 7 : 4, WHITE, synced ? text : "--:--");
+  if (full) {
+    if (synced) drawSeconds(localTime.tm_sec);
+    else drawField(226, 27, 3, 4, WHITE, ":--");
   }
-  strftime(text, sizeof(text), "%I:%M", &localTime);
-  tft.setTextColor(WHITE, BG);
-  tft.setTextSize(fullWeather ? 7 : 4);
-  tft.setCursor(x, 27);
-  tft.print(text);
-  if (fullWeather) drawSeconds(localTime.tm_sec);
-  tft.setTextSize(fullWeather ? 3 : 2);
-  tft.setCursor(fullWeather ? 254 : 131, fullWeather ? 61 : 41);
-  tft.print(localTime.tm_hour < 12 ? "AM" : "PM");
+  drawField(full ? 254 : 131, full ? 61 : 41, 2, full ? 3 : 2, WHITE,
+            synced ? (localTime.tm_hour < 12 ? "AM" : "PM") : "");
+  if (synced) strftime(text, sizeof(text), full ? "%a, %b %d, %Y" : "%a, %b %d", &localTime);
+  drawField(8, full ? 89 : 66, full ? 17 : 11, full ? 3 : 2, DIM,
+            synced ? text : "Syncing...");
+}
 
-  strftime(text, sizeof(text), fullWeather ? "%a, %b %d, %Y" : "%a, %b %d", &localTime);
-  tft.setTextSize(fullWeather ? 3 : 2);
-  tft.setTextColor(DIM, BG);
-  tft.setCursor(x, fullWeather ? 89 : 66);
-  tft.print(text);
+// Use a drawn ring instead of relying on the built-in font's character map.
+void drawTemperature(int x, int y, int degrees, int scale, uint16_t color, bool unit) {
+  char number[12];
+  snprintf(number, sizeof(number), "%d", degrees);
+  int digits = strlen(number);
+  drawField(x, y, digits, scale, color, number);
+  int end = x + digits * 6 * scale;
+  tft.drawCircle(end + scale, y + scale, scale, color);
+  if (unit) drawField(end + 3 * scale, y, 1, scale, color, "F");
+}
+
+void drawForecast() {
+  tft.drawFastVLine(159, 127, 106, GRAY);
+  drawField(167, 130, 11, 1, ACCENT, "NEXT 3 DAYS");
+  drawField(237, 130, 4, 1, WHITE, "HIGH");
+  drawField(287, 130, 3, 1, DIM, "LOW");
+  if (!weatherAvailable) {
+    drawField(167, 164, 20, 1, DIM, "Forecast unavailable");
+    return;
+  }
+  static GFXcanvas16 icon(40, 44);
+  for (int i = 0; i < 3; ++i) {
+    const ForecastDay& day = forecast[i];
+    int y = 150 + 30 * i;
+    drawField(166, y, 3, 2, WHITE, day.weekday);
+    if (icon.getBuffer()) {
+      icon.fillScreen(BG);
+      drawWeatherIcon(icon, day.code, 0, 0);
+      // Preserve thin rays and rain strokes when reducing the icon by half.
+      for (int row = 0; row < 22; ++row) {
+        for (int col = 0; col < 20; ++col) {
+          const uint16_t* p = icon.getBuffer() + row * 80 + col * 2;
+          icon.getBuffer()[row * 20 + col] = p[0] | p[1] | p[40] | p[41];
+        }
+      }
+      tft.drawRGBBitmap(204, y - 3, icon.getBuffer(), 20, 22);
+    }
+    for (int col = 0; col < 2; ++col) {
+      int temp = col ? day.low : day.high;
+      int digits = String(temp).length();
+      int scale = digits > 3 ? 1 : 2;
+      int right = col ? 311 : 266;
+      drawTemperature(right - (digits * 6 + 2) * scale, y + (2 - scale) * 4,
+                      temp, scale, col ? DIM : WHITE, false);
+    }
+  }
 }
 
 void drawWeatherPanel() {
   if (displayMode == MUSIC_ONLY) return;
-  int x = fullWeather ? 16 : 8;
-  int top = fullWeather ? 132 : 96;
-  tft.setTextSize(1);
-  tft.setTextColor(ACCENT, BG);
-  tft.setCursor(x, top);
-  tft.print(WEATHER_CITY);
+  bool full = displayMode == WEATHER_ONLY;
+  int top = full ? 128 : 96;
+  tft.fillRect(0, top, full ? 320 : 159, 240 - top, BG);
+  if (full) drawForecast();
+  if (labelStrip.getBuffer()) {
+    labelStrip.fillScreen(BG);
+    japaneseText.setForegroundColor(ACCENT);
+    japaneseText.drawUTF8(0, 14, city.c_str());
+    tft.drawRGBBitmap(8, top, labelStrip.getBuffer(), TEXT_W, 18);
+  }
   if (!weatherAvailable) {
-    tft.setCursor(x, top + 17);
-    tft.print("Weather unavailable");
+    drawField(8, top + 26, 19, 1, DIM, "Weather unavailable");
     return;
   }
-
-  tft.setTextColor(WHITE, BG);
-  tft.setTextSize(fullWeather ? 4 : 3);
-  tft.setCursor(x, top + 15);
-  tft.printf("%-5s", (String(weatherTemperature, 0) + "F").c_str());
-  int iconX = fullWeather ? 140 : 106;
-  tft.fillRect(iconX, top + 6, 40, 44, BG);
-  drawWeatherIcon(weatherCode, iconX, top + 6);
-
-  const char* condition = weatherDescription(weatherCode);
-  tft.setTextSize(2);
-  tft.setCursor(x, top + 57);
-  tft.printf("%-12s", condition);
-  tft.setTextColor(DIM, BG);
-  tft.setTextSize(2);
-  tft.setCursor(fullWeather ? 196 : x, fullWeather ? 151 : 188);
-  tft.printf("RH %3.0f%%", weatherHumidity);
-  tft.setCursor(fullWeather ? 196 : x, fullWeather ? 182 : 213);
-  tft.printf("%3.0f mph", weatherWind);
+  int temp = lroundf(weatherTemperature);
+  drawTemperature(8, top + 24, temp, temp <= -100 ? 2 : 3, WHITE, true);
+  drawWeatherIcon(tft, weatherCode, 110, top + 18);
+  drawField(8, top + 63, 12, 2, WHITE, weatherDescription(weatherCode));
+  char text[32];
+  if (full) {
+    snprintf(text, sizeof(text), "RH %.0f%%   Wind %.0f mph", weatherHumidity, weatherWind);
+    drawField(8, 219, 23, 1, DIM, text);
+  } else {
+    snprintf(text, sizeof(text), "RH %3.0f%%", weatherHumidity);
+    drawField(8, 188, 7, 2, DIM, text);
+    snprintf(text, sizeof(text), "%3.0f mph", weatherWind);
+    drawField(8, 213, 7, 2, DIM, text);
+  }
 }
 
 void drawDashboard() {
   if (displayMode == MUSIC_ONLY) return;
-  tft.setTextWrap(false);
-  tft.setTextSize(1);
-  tft.setTextColor(ACCENT);
-  tft.setCursor(8, 8);
-  tft.print(displayMode == WEATHER_ONLY ? "WEATHER" : "CLOCK & WEATHER");
-  tft.drawFastHLine(8, fullWeather ? 121 : 88, fullWeather ? 304 : 143, GRAY);
+  bool full = displayMode == WEATHER_ONLY;
+  drawField(8, 8, 15, 1, ACCENT, full ? "time & weather" : "CLOCK & WEATHER");
+  tft.drawFastHLine(8, full ? 121 : 88, full ? 304 : 143, GRAY);
   drawClock();
   drawWeatherPanel();
 }
 
-void showWeatherOnly() {
-  if (fullWeather) return;
-  fullWeather = true;
-  hasTrack = false;
-  lastStatus = "";
-  tft.fillScreen(BG);
-  drawDashboard();
-}
-
 WiFiClientSecure playbackClient;
 
-void cycleMode() {
-  displayMode = static_cast<DisplayMode>((displayMode + 1) % 3);
-  bool music = displayMode == MUSIC_ONLY;
-  if (displayMode == WEATHER_ONLY) playbackClient.stop();
+// A manual choice stays put until playback starts in combined mode.
+// An automatic switch to weather keeps checking for playback to resume.
+bool followPlayback = true;
+
+void selectMode(DisplayMode mode) {
+  displayMode = mode;
+  bool music = mode == MUSIC_ONLY;
+  if (mode == WEATHER_ONLY) playbackClient.stop();
   artX = music ? 6 : 170;
   artY = music ? 33 : 23;
   artSize = music ? MAX_ART_SIZE : 140;
@@ -730,12 +794,16 @@ void cycleMode() {
   barW = music ? 300 : TEXT_W;
   hasTrack = false;
   lastStatus = "";
-  fullWeather = displayMode == WEATHER_ONLY || (displayMode == COMBINED && !isPlaying);
   if (!music) {
-    tft.fillRect(0, 0, fullWeather ? 320 : 160, 240, BG);
+    tft.fillRect(0, 0, mode == WEATHER_ONLY ? 320 : 160, 240, BG);
     drawDashboard();
   }
-  if (!fullWeather) showStatus("Checking Spotify...");
+}
+
+void cycleMode() {
+  followPlayback = false;
+  selectMode(static_cast<DisplayMode>((displayMode + 1) % 3));
+  if (displayMode != WEATHER_ONLY) showStatus("Checking Spotify...");
   nextPollAt = 0;
 }
 
@@ -744,63 +812,111 @@ void prepareSpotifyPanel() {
     tft.fillScreen(BG);
     return;
   }
-  if (fullWeather) {
-    fullWeather = false;
-    tft.fillScreen(BG);
-    drawDashboard();
-  } else {
-    tft.fillRect(160, 0, 160, 240, BG);
-  }
+  tft.fillRect(160, 0, 160, 240, BG);
   tft.drawFastVLine(159, 8, 224, GRAY);
 }
 
-bool fetchWeather() {
+bool getWeatherJson(const String& url, JsonDocument& doc) {
   WiFiClientSecure client;
   configureTLS(client);
   HTTPClient http;
-  String url = String("https://api.open-meteo.com/v1/forecast?latitude=") +
-    String(WEATHER_LATITUDE, 4) + "&longitude=" + String(WEATHER_LONGITUDE, 4) +
-    "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
-    "&temperature_unit=fahrenheit&wind_speed_unit=mph&forecast_days=1";
-
   if (!http.begin(client, url)) return false;
-  http.setTimeout(10000);
+  http.setTimeout(8000);
   int status = http.GET();
-  if (status != HTTP_CODE_OK) {
-    Serial.printf("Weather HTTP: %d\n", status);
-    http.end();
-    return false;
-  }
-
-  String response = http.getString();
+  bool ok = status == HTTP_CODE_OK && !deserializeJson(doc, http.getString());
   http.end();
+  if (!ok) Serial.printf("Location/weather request failed (HTTP %d)\n", status);
+  return ok;
+}
+
+bool validOffset(JsonVariant value) {
+  return value.is<int>() && abs(value.as<int>()) <= 14 * 3600;
+}
+
+bool detectLocation() {
+  // The server sees the connection's public IP. No Wi-Fi identifiers are sent.
   JsonDocument doc;
-  DeserializationError error = deserializeJson(doc, response);
-  JsonObject current = doc["current"];
-  if (error || current["temperature_2m"].isNull() ||
-      current["relative_humidity_2m"].isNull() ||
-      current["wind_speed_10m"].isNull() || current["weather_code"].isNull()) {
-    Serial.println("Weather response incomplete");
-    return false;
+  if (!getWeatherJson("https://ipwho.is/?fields=success,city,latitude,longitude,timezone", doc) ||
+      !(doc["success"] | false) || !doc["latitude"].is<float>() ||
+      !doc["longitude"].is<float>() || !validOffset(doc["timezone"]["offset"])) return false;
+  String name = doc["city"] | "";
+  String zone = doc["timezone"]["id"] | "";
+  float lat = doc["latitude"], lon = doc["longitude"];
+  if (name.isEmpty() || zone.isEmpty() || fabsf(lat) > 90 || fabsf(lon) > 180) return false;
+  if (lat != latitude || lon != longitude || name != city || zone != zoneId) {
+    // Do not label an old forecast with the new city's name.
+    weatherAvailable = false;
+    weatherAttempted = false;
+    weatherDay = -1;
   }
+  city = name;
+  latitude = lat;
+  longitude = lon;
+  zoneId = zone;
+  utcOffset = doc["timezone"]["offset"].as<int>();
+  return true;
+}
+
+bool fetchWeather(bool& changed) {
+  String url = String("https://api.open-meteo.com/v1/forecast?latitude=") +
+    String(latitude, 4) + "&longitude=" + String(longitude, 4) +
+    "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
+    "&daily=weather_code,temperature_2m_max,temperature_2m_min"
+    "&temperature_unit=fahrenheit&wind_speed_unit=mph&forecast_days=4&timezone=" +
+    (zoneId.isEmpty() ? String("auto") : urlEncode(zoneId));
+
+  JsonDocument doc;
+  if (!getWeatherJson(url, doc)) return false;
+  JsonObject current = doc["current"];
+  JsonObject daily = doc["daily"];
+  if (!current["temperature_2m"].is<float>() ||
+      !current["relative_humidity_2m"].is<float>() ||
+      !current["wind_speed_10m"].is<float>() || !current["weather_code"].is<int>() ||
+      !validOffset(doc["utc_offset_seconds"])) return false;
+
+  // Daily index zero is today in the requested time zone. Validate the whole
+  // forecast before replacing the previous successful reading.
+  ForecastDay days[3] = {};
+  for (int i = 1; i <= 3; ++i) {
+    const char* date = daily["time"][i] | "";
+    struct tm day = {};
+    if (!strptime(date, "%Y-%m-%d", &day) ||
+        !daily["weather_code"][i].is<int>() ||
+        !daily["temperature_2m_max"][i].is<float>() ||
+        !daily["temperature_2m_min"][i].is<float>()) return false;
+    day.tm_hour = 12;
+    day.tm_isdst = -1;
+    mktime(&day);
+    ForecastDay& entry = days[i - 1];
+    strftime(entry.weekday, sizeof(entry.weekday), "%a", &day);
+    entry.code = daily["weather_code"][i].as<int>();
+    entry.high = lroundf(daily["temperature_2m_max"][i].as<float>());
+    entry.low = lroundf(daily["temperature_2m_min"][i].as<float>());
+  }
+  // Skip clearing and repainting the panel when the visible values match.
+  changed = !weatherAvailable ||
+            lroundf(weatherTemperature) != lroundf(current["temperature_2m"].as<float>()) ||
+            lroundf(weatherHumidity) != lroundf(current["relative_humidity_2m"].as<float>()) ||
+            lroundf(weatherWind) != lroundf(current["wind_speed_10m"].as<float>()) ||
+            weatherCode != current["weather_code"].as<int>() ||
+            (displayMode == WEATHER_ONLY && memcmp(forecast, days, sizeof(days)) != 0);
+  memcpy(forecast, days, sizeof(days));
   weatherTemperature = current["temperature_2m"].as<float>();
   weatherHumidity = current["relative_humidity_2m"].as<float>();
   weatherWind = current["wind_speed_10m"].as<float>();
   weatherCode = current["weather_code"].as<int>();
+  // Open-Meteo supplies the current offset on each refresh, including DST.
+  if (!zoneId.isEmpty()) utcOffset = doc["utc_offset_seconds"].as<int>();
+  struct tm local;
+  if (displayTime(time(nullptr), local)) weatherDay = local.tm_yday;
   weatherAvailable = true;
   return true;
 }
 
 void drawPlaybackHeading() {
-  tft.setTextSize(1);
-  tft.setTextColor(ACCENT, BG);
-  if (displayMode == MUSIC_ONLY) {
-    tft.setCursor(244, 12);
-    tft.print(isPlaying ? "NOW PLAYING" : "     PAUSED");
-    return;
-  }
-  tft.setCursor(TEXT_X, 10);
-  tft.print(isPlaying ? "NOW PLAYING" : "PAUSED     ");
+  bool music = displayMode == MUSIC_ONLY;
+  drawField(music ? 244 : TEXT_X, music ? 12 : 10, 11, 1, ACCENT,
+            isPlaying ? "NOW PLAYING" : (music ? "     PAUSED" : "PAUSED"));
 }
 
 void drawBaseScreen() {
@@ -938,14 +1054,12 @@ void drawProgress(bool force = false) {
 
     previousElapsedSecond = seconds;
 
-    tft.setTextColor(WHITE, BG);
-    tft.setTextSize(1);
-    tft.setCursor(barX, 224);
-    tft.printf("%lu:%02lu    ", (unsigned long)(progress / 60000UL),
-               (unsigned long)(seconds % 60));
-    tft.setCursor(barX + barW - 48, 224);
-    tft.printf("%5lu:%02lu", (unsigned long)(durationMs / 60000UL),
-               (unsigned long)((durationMs / 1000UL) % 60));
+    char text[16];
+    snprintf(text, sizeof(text), "%d:%02d", seconds / 60, seconds % 60);
+    drawField(barX, 224, 8, 1, WHITE, text);
+    snprintf(text, sizeof(text), "%5lu:%02lu", (unsigned long)(durationMs / 60000UL),
+             (unsigned long)((durationMs / 1000UL) % 60));
+    drawField(barX + barW - 48, 224, 8, 1, WHITE, text);
   }
 }
 
@@ -1204,7 +1318,10 @@ void sendPlaybackCommand(uint8_t button) {
       progressAtSync = currentProgress();
       progressSyncMillis = millis();
       isPlaying = !playing;
-      if (!isPlaying && displayMode == COMBINED) showWeatherOnly();
+      if (!isPlaying && displayMode == COMBINED) {
+        followPlayback = true;
+        selectMode(WEATHER_ONLY);
+      }
       if (hasTrack) {
         drawPlaybackHeading();
         scrollStart = millis();
@@ -1349,12 +1466,20 @@ void fetchSpotify() {
   }
   checkingIdle = false;
   nextPollAt = millis() + (newPlaying ? POLL_MS : IDLE_POLL_MS);
-  if (displayMode == WEATHER_ONLY || (!newPlaying && displayMode == COMBINED) ||
-      missing) {
-    isPlaying = newPlaying;
-    if (displayMode == MUSIC_ONLY) showStatus("No active playback");
-    else showWeatherOnly();
-    return;
+  if (missing || !newPlaying) {
+    if (missing || displayMode != MUSIC_ONLY) isPlaying = false;
+    if (displayMode == WEATHER_ONLY) return;
+    if (displayMode == COMBINED && followPlayback) {
+      selectMode(WEATHER_ONLY);
+      return;
+    }
+    if (missing || displayMode == COMBINED) {
+      showStatus("No active playback");
+      return;
+    }
+  } else {
+    if (displayMode == WEATHER_ONLY) selectMode(COMBINED);
+    if (displayMode == COMBINED) followPlayback = true;
   }
 
   String newId = track["id"] | "";
@@ -1475,7 +1600,9 @@ void setup() {
     TFT_SCLK, -1, TFT_MOSI, TFT_CS
   );
 
-  tft.begin();
+  // Allow more signal margin on jumper wires than the default SPI clock.
+  tft.begin(20000000);
+  tft.setTextWrap(false);
   tft.setRotation(1);
 
   // Configure controls last, after the display has claimed its SPI pins.
@@ -1485,8 +1612,6 @@ void setup() {
     Serial.println("Controls unavailable");
   }
 
-  tft.fillScreen(BG);
-  drawDashboard();
   japaneseText.begin(labelStrip);
   japaneseText.setFontMode(1);
   japaneseText.setFontDirection(0);
@@ -1494,6 +1619,8 @@ void setup() {
     u8g2_font_unifont_t_japanese2
   );
   japaneseText.setForegroundColor(WHITE);
+  tft.fillScreen(BG);
+  drawDashboard();
 
   TJpgDec.setCallback(jpegOutput);
   TJpgDec.setSwapBytes(false);
@@ -1558,7 +1685,7 @@ void loop() {
   if (clockTime >= 1700000000 && clockTime != lastClockTime) {
     if (clockTime / 60 != lastClockTime / 60) {
       drawClock();
-    } else if (fullWeather) {
+    } else if (displayMode == WEATHER_ONLY) {
       drawSeconds(clockTime % 60);
     }
     lastClockTime = clockTime;
@@ -1566,7 +1693,7 @@ void loop() {
 
   // Wi-Fi reconnection
   if (WiFi.status() != WL_CONNECTED) {
-
+    nextLocationAttempt = 0;
     if (now - lastWiFiAttempt >=
         WIFI_RETRY_MS) {
 
@@ -1595,27 +1722,31 @@ void loop() {
     return;
   }
 
+  if (AUTO_LOCATION && (!nextLocationAttempt || (int32_t)(now - nextLocationAttempt) >= 0)) {
+    playbackClient.stop();
+    bool located = detectLocation();
+    nextLocationAttempt = millis() + (located ? 6UL * 3600000 : WEATHER_INTERVAL_MS);
+    if (located) {
+      drawClock();
+    } else {
+      Serial.println("Location unavailable. Keeping the last location or Atlanta default.");
+    }
+  }
+
   uint32_t weatherInterval = lastWeatherSucceeded
     ? WEATHER_INTERVAL_MS : WEATHER_RETRY_MS;
-  if (!weatherAttempted || now - lastWeatherAttempt >= weatherInterval) {
+  struct tm local;
+  bool newDay = lastWeatherSucceeded && displayTime(time(nullptr), local) &&
+                weatherDay != local.tm_yday;
+  if (!weatherAttempted || newDay || now - lastWeatherAttempt >= weatherInterval) {
     weatherAttempted = true;
     lastWeatherAttempt = now;
-    bool wasAvailable = weatherAvailable;
-    float oldTemperature = weatherTemperature;
-    float oldHumidity = weatherHumidity;
-    float oldWind = weatherWind;
-    int oldCode = weatherCode;
+    int32_t previousOffset = utcOffset;
     playbackClient.stop();
-    lastWeatherSucceeded = fetchWeather();
-    if (displayMode != MUSIC_ONLY && lastWeatherSucceeded && (!wasAvailable ||
-        oldTemperature != weatherTemperature || oldHumidity != weatherHumidity ||
-        oldWind != weatherWind || oldCode != weatherCode)) {
-      if (!wasAvailable) {
-        // Remove the one-time "Weather unavailable" message.
-        tft.fillRect(fullWeather ? 16 : 8, fullWeather ? 149 : 113, 120, 8, BG);
-      }
-      drawWeatherPanel();
-    }
+    bool changed = !weatherAvailable;
+    lastWeatherSucceeded = fetchWeather(changed);
+    if (previousOffset != utcOffset) drawClock();
+    if (changed) drawWeatherPanel();
   }
 
   if (authorizationRequired) {
@@ -1649,8 +1780,7 @@ void loop() {
     sendPlaybackCommand(button);
   }
 
-  // Play/pause checks its own state, so weather-only needs no periodic GET.
-  if (displayMode != WEATHER_ONLY && tokenValid && !rateLimitUntil &&
+  if ((displayMode != WEATHER_ONLY || followPlayback) && tokenValid && !rateLimitUntil &&
       (nextPollAt == 0 ||
        (int32_t)(millis() - nextPollAt) >= 0)) {
 

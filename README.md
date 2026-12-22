@@ -1,16 +1,22 @@
 # Spotify and Weather
 
-Open [SpotifyAndWeather.ino](SpotifyAndWeather/SpotifyAndWeather.ino) in Arduino IDE. This is the main sketch for an ESP32-S3 and a 320×240 ILI9341 display in landscape orientation.
+Open [SmartDisplayFirmware.ino](SmartDisplayFirmware/SmartDisplayFirmware.ino) in Arduino IDE. This is the final sketch for an ESP32-S3 and a 320×240 ILI9341 display in landscape orientation.
 
-While music plays, the left half shows the clock and current weather. The right half shows album art, the song, artist and playback progress. Long labels scroll independently. Pausing or stopping playback expands the weather view until Spotify reports active playback again. The sketch checks Spotify about every two seconds during playback, every three seconds while idle, and shortly after button commands. Weather refreshes every 15 minutes.
+While music plays, the left half shows the clock and current weather. The right half shows album art, the song, artist and playback progress. Long labels scroll independently. The sketch checks Spotify about every two seconds during playback, every three seconds while waiting for playback to resume, and shortly after button commands. [Open-Meteo](https://open-meteo.com/en/docs) supplies current conditions and a three-day forecast every 15 minutes and at local midnight.
 
 ## Set up the display
 
 1. Install the ESP32 board package and select your ESP32-S3 board. The sketch uses the built-in certificate bundle in ESP32 Arduino core 4.0.0. Install ArduinoJson 7, Adafruit GFX, Adafruit ILI9341, TJpg_Decoder and U8g2_for_Adafruit_GFX with their dependencies.
 2. Connect the display using the pins below. On a 4 MB ESP32-S3, **Tools → Partition Scheme → No OTA (2MB APP/2MB SPIFFS)** works with USB uploads. Keep your existing scheme if the firmware fits. Album covers are decoded in RAM and require no filesystem setup.
 3. Register `http://127.0.0.1:8888/callback` as a redirect URI for your Spotify app. From the repository root, run `python -m pip install requests` and then `python tools/spotify_auth/authorize.py`. Enter the app's client ID and approve access in your browser.
-4. If you don't already have `SpotifyAndWeather/secrets.h`, copy [secrets.example.h](SpotifyAndWeather/secrets.example.h) to that name. Fill in Wi-Fi details and copy `client_id` and `refresh_token` from `tools/spotify_auth/tokens.json` into `SPOTIFY_CLIENT_ID` and `INITIAL_REFRESH_TOKEN`. Both local files are ignored by Git.
-5. Change the Atlanta coordinates, city and Eastern time zone near the top of the sketch if needed. Upload it and open Serial Monitor at 115200 baud for connection diagnostics.
+4. If you don't already have `SmartDisplayFirmware/secrets.h`, copy [secrets.example.h](SmartDisplayFirmware/secrets.example.h) to that name. Fill in Wi-Fi details and copy `client_id` and `refresh_token` from `tools/spotify_auth/tokens.json` into `SPOTIFY_CLIENT_ID` and `INITIAL_REFRESH_TOKEN`. Both local files are ignored by Git.
+5. Upload the sketch and open Serial Monitor at 115200 baud for connection diagnostics.
+
+### Location and time
+
+After time synchronization, the ESP32 asks [IPWhois](https://ipwhois.io/documentation) for the city, coordinates and time zone associated with the network's public IP address. The request does not include the Wi-Fi name or password. The ESP32 sends the coordinates and time zone to Open-Meteo and uses the UTC offset from each weather update for the local clock. A daylight saving change may take up to one successful refresh interval to appear.
+
+The location is approximate. VPNs, mobile hotspots and ISP routing can place you in another city. The sketch checks again after reconnecting and every six hours. If lookup fails, it keeps the last location in memory or uses Atlanta and Eastern time on a fresh boot, then retries in 15 minutes. To opt out or correct an inaccurate location, set `AUTO_LOCATION` to `false` and edit `WEATHER_LATITUDE`, `WEATHER_LONGITUDE`, `WEATHER_CITY` and `LOCAL_TIME_ZONE` in the sketch.
 
 | Display signal | ESP32 GPIO |
 | --- | --- |
@@ -33,15 +39,15 @@ Wire each normally open momentary switch between its GPIO and GND. The sketch en
 
 The display starts in combined mode. GPIO 7 cycles through these views in order.
 
-1. **Spotify and weather** shows both panels while music plays and expands the weather when playback pauses or stops.
+1. **Spotify and weather** shows both panels. When playback pauses or stops, the display switches to **Time & Weather** and returns when music resumes. You can also select the combined view while idle.
 2. **Spotify only** shows a larger cover, larger scrolling song and artist labels and a full-width progress bar. The upper-right corner shows playback status, local time and date. A paused track stays visible if Spotify still reports it.
-3. **Weather only** keeps the clock and weather full screen and suspends periodic Spotify playback checks. The music buttons still work.
+3. **Time & Weather** shows the clock with seconds and the date above current conditions on the left and the next three days' weather icons, highs and lows in °F on the right. Selecting this view manually suspends Spotify polling until you change modes. The music buttons still work. From this view, GPIO 7 always returns to the combined view.
 
 ### Enable playback controls
 
 Spotify [playback control](https://developer.spotify.com/documentation/web-api/reference/pause-a-users-playback) requires Premium and an active Spotify device. Start playback on your phone or computer first. The ESP32 controls that device over Wi-Fi.
 
-If you previously set up the read-only display, run `python tools/spotify_auth/authorize.py` again and approve `user-modify-playback-state`. Copy the new `refresh_token` from `tools/spotify_auth/tokens.json` into `INITIAL_REFRESH_TOKEN` in `SpotifyAndWeather/secrets.h`. Check that the client IDs match and upload the sketch again. A read-only token can still display songs even when button commands fail.
+If you previously set up the read-only display, run `python tools/spotify_auth/authorize.py` again and approve `user-modify-playback-state`. Copy the new `refresh_token` from `tools/spotify_auth/tokens.json` into `INITIAL_REFRESH_TOKEN` in `SmartDisplayFirmware/secrets.h`. Check that the client IDs match and upload the sketch again. A read-only token can still display songs even when button commands fail.
 
 Serial Monitor at 115200 baud reports each command. HTTP 204 means accepted. For 403 check the account, authorization and playback restrictions. For 404 start playback on a Spotify device. For 429 wait for Spotify's retry interval.
 
@@ -57,7 +63,7 @@ The knob keeps a small minimum brightness so the screen remains visible. Change 
 
 Serial Monitor reports the filtered GPIO 1 reading and GPIO 13 duty after a brightness change settles. The sketch ignores small movements to prevent noise from changing brightness. Set `BACKLIGHT_ACTIVE_LOW` to `true` only if your driver expects an inverted signal.
 
-If the light flickers while the image stays intact, select **Weather only** and turn the knob to maximum. With the default settings and ESP32 core 4.0, look for `256/256` at 115200 baud. This holds the output continuously high. If it still flickers at a steady maximum, check the display supply, common ground, LED jumper and driver connections with power disconnected. If the reported duty changes with the knob stationary, check the potentiometer wiper and its ground connection.
+If the light flickers while the image stays intact, select **Time & Weather** and turn the knob to maximum. With the default settings and ESP32 core 4.0, look for `256/256` at 115200 baud. This holds the output continuously high. If it still flickers at a steady maximum, check the display supply, common ground, LED jumper and driver connections with power disconnected. If the reported duty changes with the knob stationary, check the potentiometer wiper and its ground connection.
 
 ### Test the backlight
 
@@ -70,7 +76,7 @@ Upload [BacklightTest](examples/BacklightTest/BacklightTest.ino) with the same b
 3. Keep brightness fixed. Tap **Next** (GPIO 6) to connect using the ESP32's saved Wi-Fi network. Wait for **Save power** before comparing. If you see **Not connected**, the connection test is inconclusive.
 4. Tap **Next** again for **Awake** (Wi-Fi power saving disabled), then again for **Wi-Fi off**. Compare each state for 30 seconds. Repeat the cycle to check whether the effect follows the radio mode.
 5. While connected, tap **Play/Pause** (GPIO 5) to start or stop one ping per second to the local router. Watch for matching flashes. This test does not contact Spotify.
-6. Upload [SpotifyAndWeather](SpotifyAndWeather/SpotifyAndWeather.ino) again to restore the dashboard. Reset alone restarts the test.
+6. Upload [SmartDisplayFirmware](SmartDisplayFirmware/SmartDisplayFirmware.ino) again to restore the dashboard. Reset alone restarts the test.
 
 If both settings flicker, check the display power, ground and backlight connections. If only half brightness flickers, check the backlight driver's PWM response.
 

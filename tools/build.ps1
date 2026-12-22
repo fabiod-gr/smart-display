@@ -5,7 +5,7 @@ $cli = "$env:LOCALAPPDATA\Programs\Arduino IDE\resources\app\lib\backend\resourc
 if (-not (Test-Path -LiteralPath $cli)) {
     $cli = (Get-Command arduino-cli.exe).Source
 }
-$sketch = (Resolve-Path -LiteralPath "$PSScriptRoot\..\SpotifyAndWeather").Path
+$sketch = (Resolve-Path -LiteralPath "$PSScriptRoot\..\SmartDisplayFirmware").Path
 $prelink = 'recipe.hooks.linking.prelink.1.pattern=cmd /c call {tools.configure_link_libs.cmd} "{build.path}" "{compiler.sdk.path}"'
 if (-not $PSNativeCommandArgumentPassing -or $PSNativeCommandArgumentPassing -eq 'Legacy') {
     $prelink = $prelink.Replace('"', '\"')
