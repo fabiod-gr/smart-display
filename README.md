@@ -39,10 +39,10 @@ Wire each normally open momentary switch between its GPIO and GND. The sketch en
 | GPIO 6 | Next track |
 | GPIO 7 | Cycle display mode |
 
-The display starts in combined mode. GPIO 7 cycles through these views in order.
+The display starts in combined mode. In both Spotify views, **NOW PLAYING** changes to **PAUSED** as soon as the display detects a pause. GPIO 7 cycles through these views in order.
 
 1. **Spotify and weather** keeps the song visible for 10 seconds after detecting a pause or stop. If playback stays idle, the display switches to **Clock & Weather** and returns when playback resumes. Manually choosing the combined view while idle keeps both panels visible.
-2. **Spotify only** shows a larger cover, larger scrolling song and artist labels and a full-width progress bar. The upper-right corner shows playback status, local time and date. The display waits 10 seconds before showing **PAUSED** or **No active playback**. A paused track stays visible if Spotify still reports it.
+2. **Spotify only** shows a larger cover, larger scrolling song and artist labels and a full-width progress bar. The upper-right corner shows playback status, local time and date. A paused track stays visible if Spotify still reports it. The display waits 10 seconds before showing **No active playback**.
 3. **Clock & Weather** shows the clock with seconds and the date above current conditions on the left and the next three days' weather icons, highs and lows in °F on the right. Selecting this view manually suspends Spotify polling until you change modes. The music buttons still work. From this view, GPIO 7 always returns to the combined view.
 
 ### Enable playback controls

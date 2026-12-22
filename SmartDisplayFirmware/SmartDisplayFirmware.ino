@@ -963,8 +963,7 @@ bool fetchWeather(bool& changed) {
 
 void drawPlaybackHeading() {
   bool music = displayMode == MUSIC_ONLY;
-  const char* heading = isPlaying ? "NOW PLAYING" : "";
-  if (idlePhase == IDLE_CONFIRMED) heading = music ? "     PAUSED" : "PAUSED";
+  const char* heading = isPlaying ? "NOW PLAYING" : (music ? "     PAUSED" : "PAUSED");
   drawField(music ? 244 : TEXT_X, music ? 12 : 10, 11, 1, ACCENT, heading);
 }
 
@@ -1537,7 +1536,6 @@ void fetchSpotify() {
           selectMode(WEATHER_ONLY);
           return;
         }
-        if (hasTrack && !missing && displayMode == MUSIC_ONLY) drawPlaybackHeading();
       }
     }
     if (missing || displayMode == COMBINED) {
