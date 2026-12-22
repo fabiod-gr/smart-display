@@ -62,14 +62,14 @@ const char* SPOTIFY_URL =
 
 const uint32_t POLL_MS = 1800;
 const uint32_t IDLE_POLL_MS = 3000;
+const uint32_t PLAYBACK_GRACE_MS = 10000;
 const uint32_t WIFI_RETRY_MS = 10000;
 const uint32_t TOKEN_RETRY_MS = 30000;
 const uint32_t ART_RETRY_MS = 60000;
 
 const size_t MAX_JPEG_BYTES = 160000;
 
-// Estimate the location from the public IP. These defaults also work offline
-// for the time zone and when the lookup service is unavailable.
+// With automatic location disabled, use these manual settings instead.
 const bool AUTO_LOCATION = true;
 const float WEATHER_LATITUDE = 33.7490;
 const float WEATHER_LONGITUDE = -84.3880;
@@ -79,8 +79,9 @@ const uint32_t WEATHER_INTERVAL_MS = 900000;
 const uint32_t WEATHER_RETRY_MS = 60000;
 
 float latitude = WEATHER_LATITUDE, longitude = WEATHER_LONGITUDE;
-String city = WEATHER_CITY;
-String zoneId;  // Empty until we have an IP-based IANA time zone.
+String city = AUTO_LOCATION ? "" : WEATHER_CITY;
+bool locationFailed = false;
+bool haveUtcOffset = false;
 int32_t utcOffset = 0;
 uint32_t nextLocationAttempt = 0;
 
@@ -235,7 +236,7 @@ void sampleControls(void*) {
 bool synchronizeTime() {
 
   configTzTime(
-    LOCAL_TIME_ZONE,
+    AUTO_LOCATION ? "UTC0" : LOCAL_TIME_ZONE,
     "pool.ntp.org",
     "time.google.com"
   );
@@ -651,7 +652,8 @@ void drawWeatherIcon(Adafruit_GFX& target, int code, int x, int y) {
 }
 bool displayTime(time_t now, struct tm& result) {
   if (now < 1700000000) return false;
-  if (zoneId.isEmpty()) return localtime_r(&now, &result) != nullptr;
+  if (!AUTO_LOCATION) return localtime_r(&now, &result) != nullptr;
+  if (!haveUtcOffset) return gmtime_r(&now, &result) != nullptr;
   // Keep the system clock in UTC for TLS. Only shift the displayed time.
   now += utcOffset;
   return gmtime_r(&now, &result) != nullptr;
@@ -667,7 +669,11 @@ void drawClock() {
   struct tm localTime;
   bool synced = displayTime(time(nullptr), localTime);
   char text[32];
-  if (displayMode == MUSIC_ONLY) {
+  // Keep the clock usable even if both location services are unavailable.
+  bool music = displayMode == MUSIC_ONLY;
+  drawField(music ? 216 : 114, music ? 12 : 8, 3, 1, DIM,
+            synced && AUTO_LOCATION && !haveUtcOffset ? "UTC" : "");
+  if (music) {
     if (synced) strftime(text, sizeof(text), "%I:%M %p", &localTime);
     drawField(214, 32, 8, 2, WHITE, synced ? text : "--:--");
     if (synced) strftime(text, sizeof(text), "%a, %b %d %Y", &localTime);
@@ -742,6 +748,11 @@ void drawWeatherPanel() {
   int top = full ? 128 : 96;
   tft.fillRect(0, top, full ? 320 : 159, 240 - top, BG);
   if (full) drawForecast();
+  if (AUTO_LOCATION && city.isEmpty()) {
+    drawField(8, top, 22, 1, ACCENT, locationFailed ? "Location unavailable" : "Finding location...");
+    if (locationFailed) drawField(8, top + 24, 22, 1, DIM, "Retrying in a minute");
+    return;
+  }
   if (labelStrip.getBuffer()) {
     labelStrip.fillScreen(BG);
     japaneseText.setForegroundColor(ACCENT);
@@ -771,7 +782,7 @@ void drawWeatherPanel() {
 void drawDashboard() {
   if (displayMode == MUSIC_ONLY) return;
   bool full = displayMode == WEATHER_ONLY;
-  drawField(8, 8, 15, 1, ACCENT, full ? "time & weather" : "CLOCK & WEATHER");
+  drawField(8, 8, 15, 1, ACCENT, "CLOCK & WEATHER");
   tft.drawFastHLine(8, full ? 121 : 88, full ? 304 : 143, GRAY);
   drawClock();
   drawWeatherPanel();
@@ -782,6 +793,10 @@ WiFiClientSecure playbackClient;
 // A manual choice stays put until playback starts in combined mode.
 // An automatic switch to weather keeps checking for playback to resume.
 bool followPlayback = true;
+
+enum IdlePhase { NOT_IDLE, IDLE_PENDING, IDLE_CONFIRMED };
+IdlePhase idlePhase = NOT_IDLE;
+uint32_t idleSince = 0;
 
 void selectMode(DisplayMode mode) {
   displayMode = mode;
@@ -802,6 +817,7 @@ void selectMode(DisplayMode mode) {
 
 void cycleMode() {
   followPlayback = false;
+  idlePhase = NOT_IDLE;
   selectMode(static_cast<DisplayMode>((displayMode + 1) % 3));
   if (displayMode != WEATHER_ONLY) showStatus("Checking Spotify...");
   nextPollAt = 0;
@@ -816,45 +832,67 @@ void prepareSpotifyPanel() {
   tft.drawFastVLine(159, 8, 224, GRAY);
 }
 
-bool getWeatherJson(const String& url, JsonDocument& doc) {
+bool networkReady() {
+  return WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0);
+}
+
+bool getWeatherJson(const char* service, const String& url, JsonDocument& doc) {
+  if (!networkReady() || time(nullptr) < 1700000000) return false;
   WiFiClientSecure client;
   configureTLS(client);
   HTTPClient http;
-  if (!http.begin(client, url)) return false;
+  if (!http.begin(client, url)) {
+    Serial.printf("%s: HTTPS setup failed\n", service);
+    return false;
+  }
+  http.setConnectTimeout(5000);
   http.setTimeout(8000);
+  http.setUserAgent("SmartDisplayFirmware/1.0 (ESP32-S3)");
+  http.addHeader("Accept", "application/json");
   int status = http.GET();
-  bool ok = status == HTTP_CODE_OK && !deserializeJson(doc, http.getString());
+  if (status != HTTP_CODE_OK) {
+    if (status < 0) Serial.printf("%s: %s (%d)\n", service, HTTPClient::errorToString(status).c_str(), status);
+    else Serial.printf("%s: HTTP %d\n", service, status);
+    http.end();
+    return false;
+  }
+  DeserializationError error = deserializeJson(doc, http.getString());
   http.end();
-  if (!ok) Serial.printf("Location/weather request failed (HTTP %d)\n", status);
-  return ok;
+  if (error) Serial.printf("%s: invalid JSON (%s)\n", service, error.c_str());
+  return !error;
 }
 
-bool validOffset(JsonVariant value) {
-  return value.is<int>() && abs(value.as<int>()) <= 14 * 3600;
+bool lookupCity(const char* service, const char* url) {
+  // Both services infer location from the connection's public IP.
+  // Only the city and coordinates are needed. Open-Meteo resolves the zone.
+  JsonDocument doc;
+  if (!getWeatherJson(service, url, doc)) return false;
+  String name = doc["city"] | "";
+  name.trim();
+  float lat = doc["latitude"] | NAN;
+  float lon = doc["longitude"] | NAN;
+  if ((doc["error"] | false) || !(doc["success"] | true) || name.isEmpty() ||
+      !isfinite(lat) || !isfinite(lon) || fabsf(lat) > 90 || fabsf(lon) > 180) {
+    Serial.printf("%s: no usable city and coordinates\n", service);
+    return false;
+  }
+  Serial.printf("Location resolved by %s\n", service);
+  if (lat != latitude || lon != longitude || name != city) {
+    latitude = lat;
+    longitude = lon;
+    city = name;
+    haveUtcOffset = false;
+    weatherAvailable = false;
+    weatherAttempted = false;
+    lastWeatherSucceeded = false;
+    weatherDay = -1;
+  }
+  return true;
 }
 
 bool detectLocation() {
-  // The server sees the connection's public IP. No Wi-Fi identifiers are sent.
-  JsonDocument doc;
-  if (!getWeatherJson("https://ipwho.is/?fields=success,city,latitude,longitude,timezone", doc) ||
-      !(doc["success"] | false) || !doc["latitude"].is<float>() ||
-      !doc["longitude"].is<float>() || !validOffset(doc["timezone"]["offset"])) return false;
-  String name = doc["city"] | "";
-  String zone = doc["timezone"]["id"] | "";
-  float lat = doc["latitude"], lon = doc["longitude"];
-  if (name.isEmpty() || zone.isEmpty() || fabsf(lat) > 90 || fabsf(lon) > 180) return false;
-  if (lat != latitude || lon != longitude || name != city || zone != zoneId) {
-    // Do not label an old forecast with the new city's name.
-    weatherAvailable = false;
-    weatherAttempted = false;
-    weatherDay = -1;
-  }
-  city = name;
-  latitude = lat;
-  longitude = lon;
-  zoneId = zone;
-  utcOffset = doc["timezone"]["offset"].as<int>();
-  return true;
+  return lookupCity("ipapi.co", "https://ipapi.co/json/") ||
+         lookupCity("ipwho.is", "https://ipwho.is/");
 }
 
 bool fetchWeather(bool& changed) {
@@ -862,17 +900,20 @@ bool fetchWeather(bool& changed) {
     String(latitude, 4) + "&longitude=" + String(longitude, 4) +
     "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
     "&daily=weather_code,temperature_2m_max,temperature_2m_min"
-    "&temperature_unit=fahrenheit&wind_speed_unit=mph&forecast_days=4&timezone=" +
-    (zoneId.isEmpty() ? String("auto") : urlEncode(zoneId));
+    "&temperature_unit=fahrenheit&wind_speed_unit=mph&forecast_days=4&timezone=auto";
 
   JsonDocument doc;
-  if (!getWeatherJson(url, doc)) return false;
+  if (!getWeatherJson("Open-Meteo", url, doc)) return false;
   JsonObject current = doc["current"];
   JsonObject daily = doc["daily"];
   if (!current["temperature_2m"].is<float>() ||
       !current["relative_humidity_2m"].is<float>() ||
       !current["wind_speed_10m"].is<float>() || !current["weather_code"].is<int>() ||
-      !validOffset(doc["utc_offset_seconds"])) return false;
+      !doc["utc_offset_seconds"].is<int>() ||
+      abs(doc["utc_offset_seconds"].as<int>()) > 14 * 3600) {
+    Serial.println("Open-Meteo: incomplete current conditions or UTC offset");
+    return false;
+  }
 
   // Daily index zero is today in the requested time zone. Validate the whole
   // forecast before replacing the previous successful reading.
@@ -883,7 +924,10 @@ bool fetchWeather(bool& changed) {
     if (!strptime(date, "%Y-%m-%d", &day) ||
         !daily["weather_code"][i].is<int>() ||
         !daily["temperature_2m_max"][i].is<float>() ||
-        !daily["temperature_2m_min"][i].is<float>()) return false;
+        !daily["temperature_2m_min"][i].is<float>()) {
+      Serial.println("Open-Meteo: incomplete three-day forecast");
+      return false;
+    }
     day.tm_hour = 12;
     day.tm_isdst = -1;
     mktime(&day);
@@ -906,7 +950,11 @@ bool fetchWeather(bool& changed) {
   weatherWind = current["wind_speed_10m"].as<float>();
   weatherCode = current["weather_code"].as<int>();
   // Open-Meteo supplies the current offset on each refresh, including DST.
-  if (!zoneId.isEmpty()) utcOffset = doc["utc_offset_seconds"].as<int>();
+  if (AUTO_LOCATION) {
+    utcOffset = doc["utc_offset_seconds"].as<int>();
+    haveUtcOffset = true;
+  }
+  Serial.println("Open-Meteo: weather and local time updated");
   struct tm local;
   if (displayTime(time(nullptr), local)) weatherDay = local.tm_yday;
   weatherAvailable = true;
@@ -915,8 +963,9 @@ bool fetchWeather(bool& changed) {
 
 void drawPlaybackHeading() {
   bool music = displayMode == MUSIC_ONLY;
-  drawField(music ? 244 : TEXT_X, music ? 12 : 10, 11, 1, ACCENT,
-            isPlaying ? "NOW PLAYING" : (music ? "     PAUSED" : "PAUSED"));
+  const char* heading = isPlaying ? "NOW PLAYING" : "";
+  if (idlePhase == IDLE_CONFIRMED) heading = music ? "     PAUSED" : "PAUSED";
+  drawField(music ? 244 : TEXT_X, music ? 12 : 10, 11, 1, ACCENT, heading);
 }
 
 void drawBaseScreen() {
@@ -1275,6 +1324,17 @@ void respectRateLimit(HTTPClient& http) {
   rateLimitUntil = millis() + (seconds > 0 ? seconds : 60) * 1000UL;
 }
 
+// A pause command, a paused item and a 204 response all share one timer.
+// Repeated polls must not restart it. Freeze progress but keep the last song.
+void beginPlaybackIdle() {
+  if (idlePhase != NOT_IDLE) return;
+  idleSince = millis();
+  idlePhase = IDLE_PENDING;
+  progressAtSync = currentProgress();
+  isPlaying = false;
+  if (hasTrack) drawPlaybackHeading();
+}
+
 void sendPlaybackCommand(uint8_t button) {
   const bool toggle = button == PLAY_PAUSE;
   bool playing = isPlaying;
@@ -1315,16 +1375,17 @@ void sendPlaybackCommand(uint8_t button) {
   http.end();
   if (status == 200 || status == 204) {
     if (toggle) {
-      progressAtSync = currentProgress();
-      progressSyncMillis = millis();
-      isPlaying = !playing;
-      if (!isPlaying && displayMode == COMBINED) {
-        followPlayback = true;
-        selectMode(WEATHER_ONLY);
-      }
-      if (hasTrack) {
-        drawPlaybackHeading();
-        scrollStart = millis();
+      idlePhase = NOT_IDLE;
+      if (playing) {
+        if (displayMode == COMBINED) followPlayback = true;
+        beginPlaybackIdle();
+      } else {
+        progressSyncMillis = millis();
+        isPlaying = true;
+        if (hasTrack) {
+          drawPlaybackHeading();
+          scrollStart = millis();
+        }
       }
     }
     nextPollAt = millis() + 300;
@@ -1447,7 +1508,7 @@ bool readPlayback(JsonDocument& doc) {
 }
 
 void fetchSpotify() {
-  static bool checkingIdle = false;
+  uint32_t requestedAt = millis();
   JsonDocument doc;
   if (!readPlayback(doc)) {
     if (tokenValid) nextPollAt = millis() + IDLE_POLL_MS;
@@ -1457,27 +1518,35 @@ void fetchSpotify() {
 
   bool newPlaying = doc["is_playing"] | false;
   bool missing = track.isNull() || !track["name"].is<const char*>();
-  // Spotify can briefly return 204 between tracks. Confirm before blanking
-  // the player, but keep explicit button pauses immediate.
-  if (hasTrack && isPlaying && (missing || !newPlaying) && !checkingIdle) {
-    checkingIdle = true;
-    nextPollAt = millis() + 500;
-    return;
-  }
-  checkingIdle = false;
-  nextPollAt = millis() + (newPlaying ? POLL_MS : IDLE_POLL_MS);
   if (missing || !newPlaying) {
-    if (missing || displayMode != MUSIC_ONLY) isPlaying = false;
+    bool firstIdle = idlePhase == NOT_IDLE;
+    beginPlaybackIdle();
+    nextPollAt = millis() + IDLE_POLL_MS;
     if (displayMode == WEATHER_ONLY) return;
-    if (displayMode == COMBINED && followPlayback) {
-      selectMode(WEATHER_ONLY);
-      return;
+    if (idlePhase == IDLE_PENDING) {
+      // A fresh response to a request made at or after the deadline confirms
+      // the pause. A failed poll or a brief gap between tracks can't switch modes.
+      uint32_t elapsed = firstIdle ? 0 : requestedAt - idleSince;
+      if (elapsed < PLAYBACK_GRACE_MS) {
+        uint32_t interval = firstIdle && hasTrack ? 500 : IDLE_POLL_MS;
+        nextPollAt = idleSince + min(elapsed + interval, PLAYBACK_GRACE_MS);
+        if (missing || displayMode == COMBINED) return;
+      } else {
+        idlePhase = IDLE_CONFIRMED;
+        if (displayMode == COMBINED && followPlayback) {
+          selectMode(WEATHER_ONLY);
+          return;
+        }
+        if (hasTrack && !missing && displayMode == MUSIC_ONLY) drawPlaybackHeading();
+      }
     }
     if (missing || displayMode == COMBINED) {
-      showStatus("No active playback");
+      if (idlePhase == IDLE_CONFIRMED) showStatus("No active playback");
       return;
     }
   } else {
+    idlePhase = NOT_IDLE;
+    nextPollAt = millis() + POLL_MS;
     if (displayMode == WEATHER_ONLY) selectMode(COMBINED);
     if (displayMode == COMBINED) followPlayback = true;
   }
@@ -1692,7 +1761,7 @@ void loop() {
   }
 
   // Wi-Fi reconnection
-  if (WiFi.status() != WL_CONNECTED) {
+  if (!networkReady()) {
     nextLocationAttempt = 0;
     if (now - lastWiFiAttempt >=
         WIFI_RETRY_MS) {
@@ -1724,12 +1793,13 @@ void loop() {
 
   if (AUTO_LOCATION && (!nextLocationAttempt || (int32_t)(now - nextLocationAttempt) >= 0)) {
     playbackClient.stop();
-    bool located = detectLocation();
-    nextLocationAttempt = millis() + (located ? 6UL * 3600000 : WEATHER_INTERVAL_MS);
-    if (located) {
-      drawClock();
-    } else {
-      Serial.println("Location unavailable. Keeping the last location or Atlanta default.");
+    bool hadLocalTime = haveUtcOffset;
+    locationFailed = !detectLocation();
+    if (hadLocalTime && !haveUtcOffset) drawClock();
+    nextLocationAttempt = millis() + (locationFailed ? WEATHER_RETRY_MS : 6UL * 3600000);
+    if (locationFailed) {
+      Serial.println("Location lookup failed. Retrying in 60 seconds.");
+      if (city.isEmpty()) drawWeatherPanel();
     }
   }
 
@@ -1738,14 +1808,16 @@ void loop() {
   struct tm local;
   bool newDay = lastWeatherSucceeded && displayTime(time(nullptr), local) &&
                 weatherDay != local.tm_yday;
-  if (!weatherAttempted || newDay || now - lastWeatherAttempt >= weatherInterval) {
+  if ((!AUTO_LOCATION || !city.isEmpty()) &&
+      (!weatherAttempted || newDay || now - lastWeatherAttempt >= weatherInterval)) {
     weatherAttempted = true;
     lastWeatherAttempt = now;
+    bool hadOffset = haveUtcOffset;
     int32_t previousOffset = utcOffset;
     playbackClient.stop();
     bool changed = !weatherAvailable;
     lastWeatherSucceeded = fetchWeather(changed);
-    if (previousOffset != utcOffset) drawClock();
+    if (hadOffset != haveUtcOffset || previousOffset != utcOffset) drawClock();
     if (changed) drawWeatherPanel();
   }
 

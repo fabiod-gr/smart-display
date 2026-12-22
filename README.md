@@ -14,9 +14,11 @@ While music plays, the left half shows the clock and current weather. The right 
 
 ### Location and time
 
-After time synchronization, the ESP32 asks [IPWhois](https://ipwhois.io/documentation) for the city, coordinates and time zone associated with the network's public IP address. The request does not include the Wi-Fi name or password. The ESP32 sends the coordinates and time zone to Open-Meteo and uses the UTC offset from each weather update for the local clock. A daylight saving change may take up to one successful refresh interval to appear.
+The ESP32 waits for Wi-Fi, an IP address and a synchronized clock before making HTTPS requests. It asks [ipapi.co](https://ipapi.co/api/) for the city and coordinates associated with the network's public IP, then tries [IPWhois](https://ipwhois.io/documentation) if necessary. Neither request sends your Wi-Fi name or password. [Open-Meteo](https://open-meteo.com/en/docs) resolves the time zone from the coordinates and supplies the local UTC offset with each forecast. Daylight saving changes appear on the next successful refresh.
 
-The location is approximate. VPNs, mobile hotspots and ISP routing can place you in another city. The sketch checks again after reconnecting and every six hours. If lookup fails, it keeps the last location in memory or uses Atlanta and Eastern time on a fresh boot, then retries in 15 minutes. To opt out or correct an inaccurate location, set `AUTO_LOCATION` to `false` and edit `WEATHER_LATITUDE`, `WEATHER_LONGITUDE`, `WEATHER_CITY` and `LOCAL_TIME_ZONE` in the sketch.
+Location is approximate. VPNs, hotspots and ISP routing can place you in a different city. The display checks again after reconnecting and every six hours. If both lookups fail, it retries in one minute and keeps the last location in memory. On a fresh boot it shows **Location unavailable** and labels the clock **UTC** until local time is available. To opt out or correct an inaccurate estimate, set `AUTO_LOCATION` to `false` and edit `WEATHER_LATITUDE`, `WEATHER_LONGITUDE`, `WEATHER_CITY` and `LOCAL_TIME_ZONE` in the sketch.
+
+At 115200 baud, look for `Location resolved by` followed by `Open-Meteo: weather and local time updated`. If a request fails, Serial Monitor identifies the service and reports the connection, HTTP or data error.
 
 | Display signal | ESP32 GPIO |
 | --- | --- |
@@ -39,9 +41,9 @@ Wire each normally open momentary switch between its GPIO and GND. The sketch en
 
 The display starts in combined mode. GPIO 7 cycles through these views in order.
 
-1. **Spotify and weather** shows both panels. When playback pauses or stops, the display switches to **Time & Weather** and returns when music resumes. You can also select the combined view while idle.
-2. **Spotify only** shows a larger cover, larger scrolling song and artist labels and a full-width progress bar. The upper-right corner shows playback status, local time and date. A paused track stays visible if Spotify still reports it.
-3. **Time & Weather** shows the clock with seconds and the date above current conditions on the left and the next three days' weather icons, highs and lows in °F on the right. Selecting this view manually suspends Spotify polling until you change modes. The music buttons still work. From this view, GPIO 7 always returns to the combined view.
+1. **Spotify and weather** keeps the song visible for 10 seconds after detecting a pause or stop. If playback stays idle, the display switches to **Clock & Weather** and returns when playback resumes. Manually choosing the combined view while idle keeps both panels visible.
+2. **Spotify only** shows a larger cover, larger scrolling song and artist labels and a full-width progress bar. The upper-right corner shows playback status, local time and date. The display waits 10 seconds before showing **PAUSED** or **No active playback**. A paused track stays visible if Spotify still reports it.
+3. **Clock & Weather** shows the clock with seconds and the date above current conditions on the left and the next three days' weather icons, highs and lows in °F on the right. Selecting this view manually suspends Spotify polling until you change modes. The music buttons still work. From this view, GPIO 7 always returns to the combined view.
 
 ### Enable playback controls
 
@@ -63,7 +65,7 @@ The knob keeps a small minimum brightness so the screen remains visible. Change 
 
 Serial Monitor reports the filtered GPIO 1 reading and GPIO 13 duty after a brightness change settles. The sketch ignores small movements to prevent noise from changing brightness. Set `BACKLIGHT_ACTIVE_LOW` to `true` only if your driver expects an inverted signal.
 
-If the light flickers while the image stays intact, select **Time & Weather** and turn the knob to maximum. With the default settings and ESP32 core 4.0, look for `256/256` at 115200 baud. This holds the output continuously high. If it still flickers at a steady maximum, check the display supply, common ground, LED jumper and driver connections with power disconnected. If the reported duty changes with the knob stationary, check the potentiometer wiper and its ground connection.
+If the light flickers while the image stays intact, select **Clock & Weather** and turn the knob to maximum. With the default settings and ESP32 core 4.0, look for `256/256` at 115200 baud. This holds the output continuously high. If it still flickers at a steady maximum, check the display supply, common ground, LED jumper and driver connections with power disconnected. If the reported duty changes with the knob stationary, check the potentiometer wiper and its ground connection.
 
 ### Test the backlight
 
