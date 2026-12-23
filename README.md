@@ -1,104 +1,160 @@
-# Spotify and Weather
+# Smart Display
 
-Open [SmartDisplayFirmware.ino](SmartDisplayFirmware/SmartDisplayFirmware.ino) in Arduino IDE. This is the final sketch for an ESP32-S3 and a 320×240 ILI9341 display in landscape orientation.
+Read the current documentation [here!](https://docs.google.com/document/d/1wtIMcx2-VqOdVUEEtMYXAoiaFr0ZzUJcKfbepXmt9kk/edit?usp=sharing)
 
-While music plays, the left half shows the clock and current weather. The right half shows album art, the song, artist and playback progress. Long labels scroll independently. The sketch checks Spotify about every two seconds during playback, every three seconds while waiting for playback to resume, and shortly after button commands. [Open-Meteo](https://open-meteo.com/en/docs) supplies current conditions and a three-day forecast every 15 minutes and at local midnight.
+This is a desk display powered by an ESP32-S3 that shows the time, date, weather and whatever I’m listening to on Spotify. You can skip songs, go back a track, pause or resume playback and adjust the screen’s brightness. The music plays on your phone, computer or whichever device you have Spotify running on. The way I think of it is like an Apple Carplay type device but for your desk!
 
-## Set up the display
+**The only sketch you need to upload is [SmartDisplayFirmware.ino](SmartDisplayFirmware/SmartDisplayFirmware.ino).** The `examples` folder contains the programs that were used to test the ESP32 and the display but those are mainly there for documentation and for any curious users.
 
-1. Install the ESP32 board package and select your ESP32-S3 board. The sketch uses the built-in certificate bundle in ESP32 Arduino core 4.0.0. Install ArduinoJson 7, Adafruit GFX, Adafruit ILI9341, TJpg_Decoder and U8g2_for_Adafruit_GFX with their dependencies.
-2. Connect the display using the pins below. On a 4 MB ESP32-S3, **Tools → Partition Scheme → No OTA (2MB APP/2MB SPIFFS)** works with USB uploads. Keep your existing scheme if the firmware fits. Album covers are decoded in RAM and require no filesystem setup.
-3. Register `http://127.0.0.1:8888/callback` as a redirect URI for your Spotify app. From the repository root, run `python -m pip install requests` and then `python tools/spotify_auth/authorize.py`. Enter the app's client ID and approve access in your browser.
-4. If you don't already have `SmartDisplayFirmware/secrets.h`, copy [secrets.example.h](SmartDisplayFirmware/secrets.example.h) to that name. Fill in Wi-Fi details and copy `client_id` and `refresh_token` from `tools/spotify_auth/tokens.json` into `SPOTIFY_CLIENT_ID` and `INITIAL_REFRESH_TOKEN`. Both local files are ignored by Git.
-5. Upload the sketch and open Serial Monitor at 115200 baud for connection diagnostics.
+## What you’ll need (Breadboard)
 
-### Location and time
+If you want to make this on a breadboard, you'll need the following:
 
-The ESP32 waits for Wi-Fi, an IP address and a synchronized clock before making HTTPS requests. It asks [ipapi.co](https://ipapi.co/api/) for the city and coordinates associated with the network's public IP, then tries [IPWhois](https://ipwhois.io/documentation) if necessary. Neither request sends your Wi-Fi name or password. [Open-Meteo](https://open-meteo.com/en/docs) resolves the time zone from the coordinates and supplies the local UTC offset with each forecast. Daylight saving changes appear on the next successful refresh.
+- [ESP32-S3 N16R8](https://a.co/d/0gg5mUrq)
+- [ILI9341 Interface SPI 240x320](https://a.co/d/0845P5FW)
+- 4x Buttons
+- 1x 10 kOhm Linear Potentiometer
+- Arduino IDE (to upload the firmware to the ESP32)
+- USB-C Cable
+- Spotify [Premium for playback controls](https://developer.spotify.com/documentation/web-api/reference/pause-a-users-playback)
+- Breadboard(s), obviously
+- Jumper Wires
 
-Location is approximate. VPNs, hotspots and ISP routing can place you in a different city. The display checks again after reconnecting and every six hours. If both lookups fail, it retries in one minute and keeps the last location in memory. On a fresh boot it shows **Location unavailable** and labels the clock **UTC** until local time is available. To opt out or correct an inaccurate estimate, set `AUTO_LOCATION` to `false` and edit `WEATHER_LATITUDE`, `WEATHER_LONGITUDE`, `WEATHER_CITY` and `LOCAL_TIME_ZONE` in the sketch.
+## Wiring
 
-At 115200 baud, look for `Location resolved by` followed by `Open-Meteo: weather and local time updated`. If a request fails, Serial Monitor identifies the service and reports the connection, HTTP or data error.
+Disconnect power before wiring the display. These are the pins I used for the final firmware.
 
-| Display signal | ESP32 GPIO |
+| LCD pin | ESP32-S3 pin |
 | --- | --- |
-| CS | 10 |
-| DC | 9 |
-| RST | 8 |
-| MOSI | 11 |
-| SCLK | 12 |
+| VCC | 3V3 |
+| GND | GND |
+| CS | GPIO 10 |
+| RESET | GPIO 8 |
+| DC | GPIO 9 |
+| SDI (MOSI) | GPIO 11 |
+| SCK | GPIO 12 |
+| LED (backlight control on my module) | GPIO 13 |
 
-## Buttons and display modes
+**Check your LCD’s LED pin first.** GPIO 13 outputs a 3.3 V PWM control signal. If your module expects backlight power on that pin, use a suitable driver with current limiting and a common ground. Don’t power the backlight directly from a GPIO or connect GPIO 13 to a pin tied to the supply.
 
-Wire each normally open momentary switch between its GPIO and GND. The sketch enables internal pull-ups. Press and release once per command.
+Connect one side of each button to its GPIO and the other side to GND. The firmware enables the internal pull-ups.
 
-| ESP32-S3 pin | Button |
+| Button | ESP32-S3 pin |
 | --- | --- |
-| GPIO 4 | Previous track |
-| GPIO 5 | Pause or resume |
-| GPIO 6 | Next track |
-| GPIO 7 | Cycle display mode |
+| Previous track | GPIO 4 |
+| Play/Pause | GPIO 5 |
+| Next track | GPIO 6 |
+| Mode | GPIO 7 |
 
-The display starts in combined mode. In both Spotify views, **NOW PLAYING** changes to **PAUSED** as soon as the display detects a pause. GPIO 7 cycles through these views in order.
+For the **brightness knob**, connect the two outer terminals of the potentiometer to 3V3 and GND and the center terminal (wiper) to **GPIO 1**. If turning the knob clockwise makes the screen dimmer, swap the two outer connections.
 
-1. **Spotify and weather** keeps the song visible for 10 seconds after detecting a pause or stop. If playback stays idle, the display switches to **Clock & Weather** and returns when playback resumes. Manually choosing the combined view while idle keeps both panels visible.
-2. **Spotify only** shows a larger cover, larger scrolling song and artist labels and a full-width progress bar. The upper-right corner shows playback status, local time and date. A paused track stays visible if Spotify still reports it. The display waits 10 seconds before showing **No active playback**.
-3. **Clock & Weather** shows the clock with seconds and the date above current conditions on the left and the next three days' weather icons, highs and lows in °F on the right. Selecting this view manually suspends Spotify polling until you change modes. The music buttons still work. From this view, GPIO 7 always returns to the combined view.
+## What you’ll need (PCB)
 
-### Enable playback controls
+If you decided you wanted to use the PCB I designed this is what you'll need:
 
-Spotify [playback control](https://developer.spotify.com/documentation/web-api/reference/pause-a-users-playback) requires Premium and an active Spotify device. Start playback on your phone or computer first. The ESP32 controls that device over Wi-Fi.
+- My [PCB](KiCadFiles/SmartDisplay.kicad_pcb), obviously
+- Everything on the [Bill of Materials](KiCadFiles/SmartDisplayBOM.csv)
+- [ILI9341 Interface SPI 240x320](https://a.co/d/0845P5FW)
+- Spotify [Premium for playback controls](https://developer.spotify.com/documentation/web-api/reference/pause-a-users-playback)
+- Arduino IDE (to upload the firmware to the ESP32)
 
-If you previously set up the read-only display, run `python tools/spotify_auth/authorize.py` again and approve `user-modify-playback-state`. Copy the new `refresh_token` from `tools/spotify_auth/tokens.json` into `INITIAL_REFRESH_TOKEN` in `SmartDisplayFirmware/secrets.h`. Check that the client IDs match and upload the sketch again. A read-only token can still display songs even when button commands fail.
+You'll have to solder everything onto the PCB. Once you do that you'll be ready to move on to the next step.
 
-Serial Monitor at 115200 baud reports each command. HTTP 204 means accepted. For 403 check the account, authorization and playback restrictions. For 404 start playback on a Spotify device. For 429 wait for Spotify's retry interval.
+## Getting the firmware up and running
 
-Pressing GPIO 5 should print `Play/Pause pressed on GPIO 5`. If it doesn't, check that pressing the switch connects GPIO 5 to GND. The ESP32 checks Spotify's current state before sending the play or pause request. Look for `Spotify play HTTP` or `Spotify pause HTTP` after the state check.
+### 1. Set up the Arduino IDE
 
-### Brightness knob
+Install **esp32 by Espressif Systems** through Boards Manager. I used version **4.0.0** of the board package. The firmware uses its built-in certificate bundle.
 
-Use a 10 kΩ linear potentiometer. Connect one outer terminal to **3V3**, the center wiper to **GPIO 1** and the other outer terminal to **GND**. Swap the outer terminals if you want to reverse the direction.
+Plug the ESP32 into your computer and open the **Tools** menu in the Arduino IDE. Select the board first so the rest of the options show up. These are the settings I used for the ESP32-S3 N16R8.
 
-**GPIO 13** outputs a 20 kHz active-high PWM signal. Connect it to a 3.3 V compatible backlight control input on the display or an external backlight driver with a shared ground. Check the module's pinout first. A raw LED supply pin needs a suitable driver and current limiting. Do not power the backlight directly from a GPIO or connect the GPIO to a pin tied to the supply. A backlight wired permanently to power stays at full brightness.
-
-The knob keeps a small minimum brightness so the screen remains visible. Change `BACKLIGHT_PIN` in the sketch if your driver uses a different pin.
-
-Serial Monitor reports the filtered GPIO 1 reading and GPIO 13 duty after a brightness change settles. The sketch ignores small movements to prevent noise from changing brightness. Set `BACKLIGHT_ACTIVE_LOW` to `true` only if your driver expects an inverted signal.
-
-If the light flickers while the image stays intact, select **Clock & Weather** and turn the knob to maximum. With the default settings and ESP32 core 4.0, look for `256/256` at 115200 baud. This holds the output continuously high. If it still flickers at a steady maximum, check the display supply, common ground, LED jumper and driver connections with power disconnected. If the reported duty changes with the knob stationary, check the potentiometer wiper and its ground connection.
-
-### Test the backlight
-
-The dashboard uses **Awake** mode (`WiFi.setSleep(false)`). In testing, the backlight flickered with Wi-Fi power saving enabled and stayed steady in Awake mode. Keeping the radio awake can increase power use.
-
-Upload [BacklightTest](examples/BacklightTest/BacklightTest.ino) with the same board and partition settings as the dashboard. Keep the ESP32's saved network settings intact. The test starts with Wi-Fi off and never samples the knob. The gray screen stays static between button presses and connection status changes.
-
-1. Watch **100% steady GPIO** for 30 seconds. GPIO 13 stays high with PWM disabled.
-2. Tap **Mode** (GPIO 7) and watch **50% fixed PWM** for 30 seconds. Tap again to compare.
-3. Keep brightness fixed. Tap **Next** (GPIO 6) to connect using the ESP32's saved Wi-Fi network. Wait for **Save power** before comparing. If you see **Not connected**, the connection test is inconclusive.
-4. Tap **Next** again for **Awake** (Wi-Fi power saving disabled), then again for **Wi-Fi off**. Compare each state for 30 seconds. Repeat the cycle to check whether the effect follows the radio mode.
-5. While connected, tap **Play/Pause** (GPIO 5) to start or stop one ping per second to the local router. Watch for matching flashes. This test does not contact Spotify.
-6. Upload [SmartDisplayFirmware](SmartDisplayFirmware/SmartDisplayFirmware.ino) again to restore the dashboard. Reset alone restarts the test.
-
-If both settings flicker, check the display power, ground and backlight connections. If only half brightness flickers, check the backlight driver's PWM response.
-
-### Missing album art
-
-The display tries the preferred cover and then a smaller version if available. If both fail, check Serial Monitor at 115200 baud for the artwork HTTP status, transfer errors or JPEG decoder result. A JPEG render result of 0 means success.
-
-### Windows build check
-
-If the ESP32 4.0.0 linker stops at a space in your Windows username, run [build.ps1](tools/build.ps1) from PowerShell. It calls the Arduino IDE's bundled CLI with a temporary quoting fix and the 2 MB app setting. It only compiles the sketch.
-
-## Tools and standalone examples
-
-| File | What it does |
+| Arduino IDE setting | Value |
 | --- | --- |
-| [authorize.py](tools/spotify_auth/authorize.py) | Authorizes Spotify, saves a local refresh token and checks playback. |
-| [DisplayTest](examples/DisplayTest/DisplayTest.ino) | Draws a sample player to check the screen and wiring. |
-| [BacklightTest](examples/BacklightTest/BacklightTest.ino) | Tests backlight brightness, Wi-Fi power saving and local network activity independently. |
-| [WiFiDisplayTest](examples/WiFiDisplayTest/WiFiDisplayTest.ino) | Shows network status, IP address and signal strength. |
-| [TimeDateWeatherTest](examples/TimeDateWeatherTest/TimeDateWeatherTest.ino) | Tests the clock and Open-Meteo weather without Spotify. |
-| [SpotifyESP32Test](examples/SpotifyESP32Test/SpotifyESP32Test.ino) | Earlier playback test using a temporary access token in its own local `secrets.h`. |
+| Board | ESP32S3 Dev Module |
+| Flash Size | 16 MB (128Mb) |
+| PSRAM | OPI PSRAM |
+| Partition Scheme | **Huge APP (3MB No OTA/1MB SPIFFS)** |
+| USB Mode | Hardware CDC and JTAG |
+| USB CDC On Boot | Enabled |
+| Upload Mode | UART0 / Hardware CDC |
+| Port | Select the COM port that appears when you plug in the board. |
 
-The Wi-Fi and weather examples have inline placeholders. Keep actual passwords out of tracked sketches.
+In Library Manager, install these libraries along with their dependencies.
+
+- ArduinoJson 7
+- Adafruit GFX Library
+- Adafruit ILI9341
+- TJpg_Decoder
+- U8g2_for_Adafruit_GFX
+
+### 2. Authorize Spotify
+
+Create an app in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard). Add the following redirect URI exactly as it appears here, save your changes and copy the app’s **Client ID**.
+
+```text
+http://127.0.0.1:8888/callback
+```
+
+Open a terminal in the folder containing this README and run these two commands.
+
+```sh
+python -m pip install requests
+python tools/spotify_auth/authorize.py
+```
+
+Paste your Client ID when prompted. The [authorization script](tools/spotify_auth/authorize.py) will open your browser. Sign in with the Spotify account you’ll be listening on and approve access.
+
+Once you see `Spotify authorization successful!`, open `tools/spotify_auth/tokens.json`. If the terminal also says `No current playback found.`, you’re still good to go. The script saves your token before it checks what song you’re playing.
+
+### 3. Add your Wi-Fi and Spotify info
+
+Make a copy of [secrets.example.h](SmartDisplayFirmware/secrets.example.h) in the same folder and name it `secrets.h`. Open the copy and replace the four placeholders inside the quotation marks.
+
+| In `SmartDisplayFirmware/secrets.h` | What to enter |
+| --- | --- |
+| `WIFI_SSID` | Your Wi-Fi network name |
+| `WIFI_PASS` | Your Wi-Fi password |
+| `SPOTIFY_CLIENT_ID` | The `client_id` value from `tokens.json` |
+| `INITIAL_REFRESH_TOKEN` | The `refresh_token` value from `tokens.json` |
+
+Keep both files private. I’ve added `secrets.h` and `tokens.json` to [.gitignore](.gitignore). The ESP32 renews its own access tokens, so you can close the Python script after setup.
+
+### 4. Upload and test it
+
+1. Connect the ESP32-S3 to your computer and open [SmartDisplayFirmware.ino](SmartDisplayFirmware/SmartDisplayFirmware.ino) in the Arduino IDE.
+2. Select the board’s USB port under **Tools → Port** and click **Upload**.
+3. Start playing a song on your phone or computer. Once the ESP32 connects to Wi-Fi, you should see the clock and weather on the left and the album cover, song, artist and progress bar on the right.
+4. Press **Play/Pause**. The heading should change to **PAUSED**. Press it again to resume, then turn the knob to check the backlight.
+
+## Using the display
+
+Press **Mode** to cycle through the three views in order.
+
+| View | What you’ll see |
+| --- | --- |
+| **Combined** | Clock and weather on the left, Spotify on the right. This is the default. |
+| **Spotify Only** | A larger album cover and song info, with the time and date in the upper right corner. |
+| **Clock & Weather** | A clock with seconds, today’s weather and the next three days’ forecasts with highs and lows in °F. |
+
+If you pause or stop playback in the combined view, the display waits 10 seconds before switching to Clock & Weather. Start playing music again and it’ll switch back. If you pick Clock & Weather yourself, it stays there until you press **Mode** again. The music buttons still work.
+
+### Setting your location
+
+You can leave `AUTO_LOCATION` on for the first upload. The ESP32 estimates your city from your network’s public IP using [ipapi.co](https://ipapi.co/api/) or [IPWhois](https://ipwhois.io/documentation). [Open-Meteo](https://open-meteo.com/en/docs) provides the local time offset and weather. The weather updates every 15 minutes and at local midnight.
+
+If the display thinks you live a couple of cities over, set `AUTO_LOCATION` to `false` near the top of the sketch. Update `WEATHER_CITY`, `WEATHER_LATITUDE`, `WEATHER_LONGITUDE` and `LOCAL_TIME_ZONE`, then upload the sketch again. Use the same POSIX time zone format as the Eastern time example in the sketch.
+
+## Troubleshooting
+
+Open **Serial Monitor at 115200 baud**. Here’s what I’d check first.
+
+| Problem | What to check |
+| --- | --- |
+| `secrets.h` is missing | Make sure it’s in the same folder as `SmartDisplayFirmware.ino` and didn’t get saved as `secrets.h.txt`. |
+| The sketch is too large | Check that **Tools → Partition Scheme** is set to **Huge APP (3MB No OTA/1MB SPIFFS)**. |
+| The screen says **Reauthorize Spotify** | Run the Python script again, update both Spotify values in `secrets.h` and reupload the firmware. |
+| The song shows up but the controls don’t work | Start playback on an active device. If you previously granted read-only access, repeat steps 2–4 to grant playback control. Pressing Play/Pause should print `Play/Pause pressed on GPIO 5`. |
+| The clock says **UTC** or the city is missing | Look for `Location resolved by` and `Open-Meteo: weather and local time updated`. If both lookups fail, the ESP32 retries in a minute. You can also [set your location manually](#setting-your-location). |
+| The backlight doesn’t respond | Turn the knob and check the GPIO 1 reading and GPIO 13 duty cycle. At full brightness you should see `256/256`. |
+
+If the Windows linker trips over a space in your username, run `.\tools\build.ps1` from the repo root in PowerShell. The [build script](tools/build.ps1) checks that the firmware compiles. You’ll still need to upload it through the Arduino IDE.
