@@ -1,10 +1,13 @@
 # Smart Display
 
-Read the current documentation [here!](https://docs.google.com/document/d/1wtIMcx2-VqOdVUEEtMYXAoiaFr0ZzUJcKfbepXmt9kk/edit?usp=sharing)
-
 This is a desk display powered by an ESP32-S3 that shows the time, date, weather and whatever I’m listening to on Spotify. You can skip songs, go back a track, pause or resume playback and adjust the screen’s brightness. The music plays on your phone, computer or whichever device you have Spotify running on. The way I think of it is like an Apple Carplay type device but for your desk!
 
 **The only sketch you need to upload is [SmartDisplayFirmware.ino](SmartDisplayFirmware/SmartDisplayFirmware.ino).** The `examples` folder contains the programs that were used to test the ESP32 and the display but those are mainly there for documentation and for any curious users.
+
+## Current State of the Project
+As of December 22, 2026: PCBs have been ordered from OSH Park and parts have been ordered from DigiKey. Now I just gotta wait.
+
+Read the current documentation [here!](https://docs.google.com/document/d/1wtIMcx2-VqOdVUEEtMYXAoiaFr0ZzUJcKfbepXmt9kk/edit?usp=sharing)
 
 ## What you’ll need (Breadboard)
 
