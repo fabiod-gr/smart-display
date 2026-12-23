@@ -1,0 +1,15 @@
+Quantity,Part Number,Customer Reference
+1,5407-ESP32-S3-WROOM-1-N16R8CT-ND,U1 — ESP32-S3-WROOM-1-N16R8
+1,296-TLV76733DRVTCT-ND,U2 — TLV76733 3.3 V regulator
+1,497-5235-1-ND,U3 — USBLC6-2SC6 USB ESD protector
+1,2073-USB4105-GF-ACT-ND,J1 — USB-C receptacle
+1,311-10.0KCRCT-ND,R1 — 10 kOhm resistor
+2,541-5.10KCCT-ND,"R2, R3 — 5.1 kOhm resistors"
+2,541-22.0CCT-ND,"R4, R5 — 22 Ohm USB series resistors"
+3,399-C0805C106K8PAC7210CT-ND,"C1, C4, C5 — 10 uF capacitors"
+3,399-C0805C104K5RACTUCT-ND,"C2, C6, C7 — 100 nF capacitors"
+1,399-C0805C105K4RACTUCT-ND,C3 — 1 uF capacitor
+2,2223-TS02-66-43-BK-100-LCR-D-ND,"SW1, SW2 — reset and boot tactile switches"
+1,1528-4958-ND,SW3-SW6 — need 4 hot-swap sockets; DigiKey pack contains 20
+1,1528-4955-ND,SW3-SW6 — need 4 mechanical switches; DigiKey pack contains 10
+1,PTV09A-4015F-B103-ND,RV1 — 10 kOhm linear potentiometer
